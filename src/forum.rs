@@ -15,7 +15,7 @@ const MAX_CONTEXT_MESSAGES: usize = 20;
 const MAX_CONTEXT_CHARS: usize = 16_000;
 const STATE_PATH: &str = ".knownsphere_forum_state.json";
 const MAX_FORUM_TAGS: usize = 20;
-const MAX_TAG_NAME_CHARS: usize = 20;
+const MAX_FORUM_MODEL_CHARS: usize = 128;
 
 pub fn parse_model_tags(
     default_model: &str,
@@ -30,9 +30,9 @@ pub fn parse_model_tags(
     }
     models.push(default_model.to_owned());
     for model in &models {
-        if model.is_empty() || model.chars().count() > MAX_TAG_NAME_CHARS {
+        if model.is_empty() || model.chars().count() > MAX_FORUM_MODEL_CHARS {
             return Err(format!(
-                "Forum model names must contain 1 to {MAX_TAG_NAME_CHARS} characters: {model:?}"
+                "Forum model names must contain 1 to {MAX_FORUM_MODEL_CHARS} characters: {model:?}"
             ));
         }
     }
@@ -1023,9 +1023,11 @@ mod tests {
             parse_model_tags("gpt-6-ultra", Some("claude-opus-5.5,other")).unwrap(),
             ["claude-opus-5.5", "other", "gpt-6-ultra"]
         );
-        assert!(
-            parse_model_tags("gpt-6-ultra", Some("model-name-over-twenty-characters")).is_err()
+        assert_eq!(
+            parse_model_tags("gpt-6-ultra", Some("model-name-over-twenty-characters")).unwrap(),
+            ["model-name-over-twenty-characters", "gpt-6-ultra"]
         );
+        assert!(parse_model_tags("gpt-6-ultra", Some(&"m".repeat(129))).is_err());
         assert!(parse_model_tags("gpt-6-ultra", Some("model,,other")).is_err());
         assert_eq!(
             parse_model_tags("gpt-6-ultra", Some(" ")).unwrap(),

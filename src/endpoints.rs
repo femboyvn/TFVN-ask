@@ -123,9 +123,8 @@ impl EndpointSet {
     }
 
     /// One Discord tag per endpoint that lists each model, in that model order.
-    /// The Discord name is `provider/model`. When that is longer than 20
-    /// characters, a repeated provider word and a trailing `YYYYMMDD` are
-    /// removed. The stored label keeps the full model id.
+    /// The Discord name is `provider/model`, shortened to at most 20 characters.
+    /// The stored label keeps the full model id.
     pub fn forum_tags(&self, models: &[String]) -> Result<Vec<ForumModelTag>, String> {
         let mut tags = Vec::new();
         let mut used_names = Vec::new();
@@ -768,8 +767,11 @@ fn normalize_model_key(model: &str) -> String {
         .collect()
 }
 
-/// Discord tag names stop at 20 characters. Prefer the full model id, then
-/// drop a leading word shared with the provider, then a trailing date.
+/// Discord tag names stop at 20 characters. Prefer the full model id, then a
+/// leading word shared with the provider, then a trailing date. A hyphenated
+/// provider can keep only the part after the first hyphen. Later attempts
+/// remove hyphens and leading model words, then cut the name and add a number
+/// so two models do not share a tag.
 fn discord_tag_name(provider: &str, model: &str, used: &[String]) -> Result<String, String> {
     for candidate in tag_name_candidates(provider, model) {
         if candidate.chars().count() > MAX_FORUM_TAG_CHARS {
@@ -789,35 +791,158 @@ fn discord_tag_name(provider: &str, model: &str, used: &[String]) -> Result<Stri
 }
 
 fn tag_name_candidates(provider: &str, model: &str) -> Vec<String> {
-    let mut shown = vec![model.to_owned()];
-    if let Some(head) = provider.split('-').next().filter(|head| !head.is_empty()) {
-        if let Some(rest) = strip_leading_token(model, head) {
-            shown.push(rest);
+    let providers = provider_forms(provider);
+    let forms = model_forms(provider, model);
+    let mut tags = Vec::new();
+    for name in &providers {
+        for form in &forms {
+            push_tag(&mut tags, name, form);
         }
     }
-    let mut dated = Vec::new();
-    for item in &shown {
-        let mut current = item.clone();
+    for name in &providers {
+        for form in &forms {
+            let compact = compact_model(form);
+            if compact != *form {
+                push_tag(&mut tags, name, &compact);
+            }
+        }
+    }
+    let mut dropped = Vec::new();
+    for form in &forms {
+        for shorter in drop_leading_tokens(form) {
+            push_unique(&mut dropped, shorter);
+        }
+    }
+    for form in &dropped {
+        for name in &providers {
+            push_tag(&mut tags, name, form);
+        }
+        let compact = compact_model(form);
+        if compact != *form {
+            for name in &providers {
+                push_tag(&mut tags, name, &compact);
+            }
+        }
+    }
+    for name in &providers {
+        push_truncated(&mut tags, name, model);
+    }
+    tags
+}
+
+/// Full name, then the part after the first hyphen, then the part before it.
+/// `openai-pro` and `openai-plus` share a head and differ in the tail.
+fn provider_forms(provider: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    push_unique(&mut forms, provider.to_owned());
+    if let Some((head, tail)) = provider.split_once('-') {
+        if !tail.is_empty() {
+            push_unique(&mut forms, tail.to_owned());
+        }
+        if !head.is_empty() {
+            push_unique(&mut forms, head.to_owned());
+        }
+    }
+    if provider.chars().count() > 12 {
+        let short: String = provider.chars().take(12).collect();
+        let short = short.trim_end_matches(['-', '_', '.']);
+        if !short.is_empty() {
+            push_unique(&mut forms, short.to_owned());
+        }
+    }
+    forms
+}
+
+fn model_forms(provider: &str, model: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    push_unique(&mut forms, model.to_owned());
+    if let Some(head) = provider.split('-').next().filter(|head| !head.is_empty()) {
+        if let Some(rest) = strip_leading_token(model, head) {
+            push_unique(&mut forms, rest);
+        }
+    }
+    let base = forms.clone();
+    for item in base {
+        let mut current = item;
         while let Some(shorter) = strip_trailing_date(&current) {
-            dated.push(shorter.clone());
+            push_unique(&mut forms, shorter.clone());
             current = shorter;
         }
     }
-    shown.extend(dated);
-    let mut tags = Vec::new();
-    for item in shown {
-        if item.is_empty() {
+    forms
+}
+
+fn compact_model(model: &str) -> String {
+    model
+        .chars()
+        .filter(|character| !matches!(character, '-' | '_'))
+        .collect()
+}
+
+fn drop_leading_tokens(model: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    let mut current = model;
+    while let Some((_, tail)) = current.split_once('-') {
+        if tail.is_empty()
+            || !tail
+                .chars()
+                .any(|character| !matches!(character, '-' | '_' | '.'))
+        {
+            break;
+        }
+        forms.push(tail.to_owned());
+        current = tail;
+    }
+    forms
+}
+
+fn push_tag(tags: &mut Vec<String>, provider: &str, model: &str) {
+    if provider.is_empty() || model.is_empty() {
+        return;
+    }
+    push_unique(tags, format!("{provider}/{model}"));
+}
+
+fn push_unique(tags: &mut Vec<String>, tag: String) {
+    if tag.is_empty() || tags.iter().any(|known| known.eq_ignore_ascii_case(&tag)) {
+        return;
+    }
+    tags.push(tag);
+}
+
+fn push_truncated(tags: &mut Vec<String>, provider: &str, model: &str) {
+    let prefix = provider.chars().count() + 1;
+    if prefix >= MAX_FORUM_TAG_CHARS {
+        return;
+    }
+    let budget = MAX_FORUM_TAG_CHARS - prefix;
+    let clip = |count: usize| -> String {
+        let mut body: String = model.chars().take(count).collect();
+        while body
+            .chars()
+            .last()
+            .is_some_and(|character| matches!(character, '-' | '_' | '.'))
+        {
+            body.pop();
+        }
+        body
+    };
+    let body = clip(budget);
+    if !body.is_empty() {
+        push_tag(tags, provider, &body);
+    }
+    for number in 2..100u32 {
+        let mark = format!("-{number}");
+        let mark_len = mark.chars().count();
+        if budget <= mark_len {
+            break;
+        }
+        let body = clip(budget - mark_len);
+        if body.is_empty() {
             continue;
         }
-        let tag = format!("{provider}/{item}");
-        if !tags
-            .iter()
-            .any(|known: &String| known.eq_ignore_ascii_case(&tag))
-        {
-            tags.push(tag);
-        }
+        push_tag(tags, provider, &format!("{body}{mark}"));
     }
-    tags
 }
 
 fn strip_leading_token(model: &str, head: &str) -> Option<String> {
@@ -835,6 +960,10 @@ fn strip_leading_token(model: &str, head: &str) -> Option<String> {
 }
 
 fn strip_trailing_date(model: &str) -> Option<String> {
+    strip_compact_date(model).or_else(|| strip_calendar_date(model))
+}
+
+fn strip_compact_date(model: &str) -> Option<String> {
     let (body, date) = model.rsplit_once('-')?;
     if !body.is_empty()
         && date.len() == 8
@@ -844,6 +973,23 @@ fn strip_trailing_date(model: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn strip_calendar_date(model: &str) -> Option<String> {
+    let (rest, day) = model.rsplit_once('-')?;
+    let (rest, month) = rest.rsplit_once('-')?;
+    let (body, year) = rest.rsplit_once('-')?;
+    if body.is_empty()
+        || year.len() != 4
+        || month.len() != 2
+        || day.len() != 2
+        || !year.chars().all(|character| character.is_ascii_digit())
+        || !month.chars().all(|character| character.is_ascii_digit())
+        || !day.chars().all(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(body.to_owned())
 }
 
 fn valid_model_id(model: &str) -> bool {
@@ -1135,7 +1281,108 @@ mod tests {
             |_| None,
         )
         .unwrap();
-        assert!(expect_err(long.forum_tags(&["claude-opus-5-5".into()])).contains("20 characters"));
+        assert_eq!(
+            long.forum_tags(&["claude-opus-5-5".into()]).unwrap(),
+            [ForumModelTag {
+                name: "backup/claudeopus55".into(),
+                label: "backup/claude-opus-5-5".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn long_provider_tags_keep_a_readable_name_and_the_full_model() {
+        let set = EndpointSet::parse(
+            &json!({
+                "endpoints": [
+                    {
+                        "name": "openai-pro",
+                        "base_url": "https://pro.example/v1",
+                        "api_key": "pro-key",
+                        "models": [
+                            "gpt-5.2-pro",
+                            "gpt-5.2-2025-12-11",
+                            "gpt-5.2-pro-2025-12-11",
+                            "codex-auto-review",
+                            "gpt-4o-audio-preview",
+                            "gpt-4o-realtime-preview"
+                        ]
+                    },
+                    {
+                        "name": "openai-plus",
+                        "base_url": "https://plus.example/v1",
+                        "api_key": "plus-key",
+                        "models": [
+                            "gpt-5.2-pro",
+                            "gpt-5.2-2025-12-11",
+                            "codex-auto-review",
+                            "gpt-4o-audio-preview",
+                            "gpt-4o-realtime-preview"
+                        ]
+                    }
+                ]
+            }),
+            |_| None,
+        )
+        .unwrap();
+        let tags = set
+            .forum_tags(&[
+                "gpt-5.2-pro".into(),
+                "gpt-5.2-2025-12-11".into(),
+                "gpt-5.2-pro-2025-12-11".into(),
+                "codex-auto-review".into(),
+                "gpt-4o-audio-preview".into(),
+                "gpt-4o-realtime-preview".into(),
+            ])
+            .unwrap();
+        let names: Vec<_> = tags.iter().map(|tag| tag.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "pro/gpt-5.2-pro",
+                "plus/gpt-5.2-pro",
+                "openai-pro/gpt-5.2",
+                "openai-plus/gpt-5.2",
+                "openai/gpt-5.2-pro",
+                "pro/codexautoreview",
+                "plus/codexautoreview",
+                "pro/4o-audio-preview",
+                "plus/4oaudiopreview",
+                "pro/realtime-preview",
+                "plus/realtimepreview",
+            ]
+        );
+        assert!(names.iter().all(|name| name.chars().count() <= 20));
+        assert_eq!(tags[4].label, "openai-pro/gpt-5.2-pro-2025-12-11");
+        assert_eq!(tags[0].label, "openai-pro/gpt-5.2-pro");
+    }
+
+    #[test]
+    fn clipped_forum_tags_stay_unique() {
+        let first = format!("{}1suffix", "a".repeat(13));
+        let second = format!("{}2suffix", "a".repeat(13));
+        let set = EndpointSet::parse(
+            &json!({
+                "endpoints": [{
+                    "name": "backup",
+                    "base_url": "https://backup.example/v1",
+                    "api_key": "backup-key",
+                    "models": [first, second]
+                }]
+            }),
+            |_| None,
+        )
+        .unwrap();
+        let tags = set.forum_tags(&[first.clone(), second.clone()]).unwrap();
+        assert_eq!(tags[0].name, format!("backup/{}", "a".repeat(13)));
+        assert_eq!(tags[1].name, format!("backup/{}-2", "a".repeat(11)));
+        assert_eq!(tags[0].label, format!("backup/{first}"));
+        assert_eq!(tags[1].label, format!("backup/{second}"));
+        assert!(tags.iter().all(|tag| tag.name.chars().count() <= 20));
+        assert_ne!(
+            tags[0].name.to_ascii_lowercase(),
+            tags[1].name.to_ascii_lowercase()
+        );
     }
 
     #[test]

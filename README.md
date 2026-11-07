@@ -36,7 +36,7 @@ Copy `.env.example` to `.env` in the working directory and replace the placehold
 | `CONVERSATION_STORE_PATH` | no | `.knownsphere_conversations.json` | Channel history file, read by the memory process |
 | `MEMORY_STORE_PATH` | no | `.knownsphere_memories.json` | Preference file, read by the memory process |
 
-A base URL that already ends in `/chat/completions` is used unchanged. Any other base receives that suffix. Without an endpoint file, every model shares `OPENAI_API_BASE_URL` and `OPENAI_API_KEY`. With an endpoint file, each entry has its own base URL and key. Forum tag names are limited to 20 characters.
+A base URL that already ends in `/chat/completions` is used unchanged. Any other base receives that suffix. Without an endpoint file, every model shares `OPENAI_API_BASE_URL` and `OPENAI_API_KEY`. With an endpoint file, each entry has its own base URL and key. Forum tag names are limited to 20 characters. A longer `provider/model` pair is shortened on the tag, and the reply still shows the full id.
 
 Wake names are 2–32 characters: letters, numbers, spaces, hyphens, or underscores.
 

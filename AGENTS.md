@@ -29,7 +29,7 @@ Change them only when the task is specifically about that behavior.
 - Nickname, pronouns, interests, and reply style are the only preference fields. Validation in `storage.rs` drops sensitive text, contact details, URLs, mentions, and over-long values. Keep that filter on every read and write path.
 - `memory_off` and `memory_forget` erase that member's history in the guild. Another member's rows stay. Opt-out survives restart. While memory is off, new preferences and history are not saved.
 - Weather, quotes, definitions, encyclopedia extracts, the clock, arithmetic, and dice come from tools. The model is told not to invent them. Weather replies keep an Open-Meteo attribution.
-- The system prompt forbids sexualizing minors and explicit sexual conversation, and it tells the model to drop the playful voice for distress or practical help.
+- The system prompt forbids sexualizing minors in every channel, and forbids explicit sexual conversation except where the host note says the channel is age-restricted. It tells the model to drop the playful voice for distress or practical help.
 - User-facing length limits count Unicode scalar values (`chars().count()`), including the 1900-character Discord split.
 - JSON stores are written to a sibling `*.tmp` file and then renamed.
 

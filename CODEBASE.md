@@ -30,7 +30,7 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/forum.rs` | Forum tags, eligibility, shared thread context, title cleanup, activation file |
 | `src/mcp.rs` | MCP server and client, tool catalog, scope injection |
 | `src/storage.rs` | Conversation and memory JSON stores, preference validation |
-| `src/skills.rs` | Weather, quotes, clock, dice, charts, exports, and dispatch into calculator, knowledge, plot, and export |
+| `src/skills.rs` | Weather, quotes, clock, dice, charts, exports, channel context, and dispatch into calculator, knowledge, plot, and export |
 | `src/calculator.rs` | Arithmetic parser used by the `calculate` and `plot` tools |
 | `src/plot.rs` | Line, bar, and scatter sampling. `src/plot.py` draws the PNG with matplotlib |
 | `src/export.rs` | Markdown bundle for an Excel sheet, note, text, or source the member asked to download |
@@ -71,12 +71,12 @@ Normal chat holds a mutex keyed by `{guild}:{user}` so one member's turns cannot
 
 `generate_chat_response`:
 
-1. System prompt (`SYSTEM_PROMPT`).
+1. System prompt (`SYSTEM_PROMPT`) with a host channel note appended. `age_restricted` comes from the channel's Discord age-restricted flag. Threads, including forum posts, use the parent channel. A failed lookup stays closed. Explicit adult conversation is allowed only when that flag is true. Sexual content about minors stays forbidden in every channel. Channel name and topic are labels, not permission.
 2. `memory_context` for this guild, user, and channel. When memory is on and no history override is passed, stored history is included (at most 10 messages).
 3. Saved preferences as a user message labeled untrusted data, when memory is on and any field is set.
 4. Memory-router notes, when present.
 5. The member prompt.
-6. Up to four model rounds with `chat_tools`. Each round may contain at most four tool calls. Tool errors are returned to the model as `{"error":...}`. A finished answer that used `weather` and omitted the word `open-meteo` gets an Open-Meteo line appended.
+6. Up to four model rounds with `chat_tools`. Each round may contain at most four tool calls. Tool errors are returned to the model as `{"error":...}`. When the model calls `channel_context`, the parent replaces the arguments with the facts resolved for this turn. A finished answer that used `weather` and omitted the word `open-meteo` gets an Open-Meteo line appended.
 7. `retry_in_order` walks `EndpointSet::attempts`. The preferred model is tried first, on each endpoint that lists it, then the other configured models, at most four attempts. `FALLBACK_MODEL`, set to `provider/model`, replaces that other-model walk with that one pair. Transport failures, HTTP errors, empty completions, and tool-loop failures try the next attempt. Chat tools are read-only, so a failed attempt starts again from the original messages.
 
 The Discord reply ends with `provider/model` for the attempt that answered, for example `openai/gpt-4o-mini`. That label is not stored in conversation history. The first Discord chunk replies to the member without pinging them and gets a 🔄 reaction and a Change model button. Later chunks are plain messages. Chunks are at most 1900 characters, split on a newline or space when one sits in the second half of the window. The first chunk also carries any chart images and export files. Export bytes are removed from the tool result before the model sees it, and conversation history stores the caption.
@@ -147,6 +147,7 @@ Preference limits:
 | `define_word` | `api.dictionaryapi.dev` | English word, 1–60 letters plus space, hyphen, or apostrophe. Up to five definitions. |
 | `search_encyclopedia` | English Wikipedia API | Query 2–120 characters. Up to three intro extracts. User-Agent `KnownSphereBot/{version}`. |
 | `export_file` | Local Markdown bundle | One `.md` attachment. Parts are `excel` (a table plus a CSV block), `markdown`, `text`, or `code`, at most 8. The file follows the requested text, up to 8 MiB, and is not clipped to the Discord message limit. A single markdown part is the file body. |
+| `channel_context` | Discord channel object, resolved by the parent | Name, kind, topic, and `age_restricted`. The parent injects the arguments. Threads use the parent channel's age-restricted flag. The model schema has no fields. |
 
 Skill HTTP calls time out after 10 seconds. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The MCP client waits 30 seconds for one response line.
 

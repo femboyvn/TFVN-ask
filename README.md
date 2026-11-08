@@ -102,8 +102,11 @@ The chat model can call these tools. It is instructed to use them for live facts
 | A dice roll | `roll_dice` | The host CSPRNG. Default is one six-sided die |
 | An English definition | `define_word` | [Free Dictionary API](https://dictionaryapi.dev/) |
 | Background facts | `search_encyclopedia` | [English Wikipedia](https://en.wikipedia.org/) |
+| Which channel this is | `channel_context` | The Discord channel the bot is answering in |
 
 Weather results are model forecasts, not official warnings. The quote API has no topic filter. Dictionary and Wikipedia results can be incomplete. Give a city for weather. The bot does not guess a member's location. A chart uses the numbers or formula in the request. The Docker image attaches it as a PNG. A host without Python 3 and matplotlib cannot draw one. An export request becomes one Markdown file attached to the reply. A sheet inside that file is a table plus a CSV block. The file is as long as the request, up to 8 MiB.
+
+The bot reads the Discord age-restricted flag for the channel it is answering in. Threads, including forum posts, use the parent channel's flag. When that flag is on, adult topics are allowed. Sexual content about anyone under 18 stays refused, and a channel whose name says 18+ stays closed unless Discord marks it age-restricted. `channel_context` reports those same host facts.
 
 The bot needs outbound HTTPS to Discord, your chat API, and the sources above.
 

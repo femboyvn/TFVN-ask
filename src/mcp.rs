@@ -368,6 +368,35 @@ fn model_tools_from_available(
                 });
             }
         }
+        if *name == "channel_context" {
+            if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                for field in [
+                    "name",
+                    "kind",
+                    "topic",
+                    "age_restricted",
+                    "guild_id",
+                    "channel_id",
+                ] {
+                    properties.remove(field);
+                }
+            }
+            if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+                required.retain(|item| {
+                    !matches!(
+                        item.as_str(),
+                        Some(
+                            "name"
+                                | "kind"
+                                | "topic"
+                                | "age_restricted"
+                                | "guild_id"
+                                | "channel_id"
+                        )
+                    )
+                });
+            }
+        }
         model_tools.push(json!({"type":"function","function":{
             "name":name,
             "description":definition.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -539,6 +568,7 @@ mod tests {
                 "define_word",
                 "search_encyclopedia",
                 "export_file",
+                "channel_context",
                 "future_lookup"
             ]
         );
@@ -581,6 +611,15 @@ mod tests {
                 .get("maxLength")
                 .is_none()
         );
+        let channel_context = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "channel_context")
+            .unwrap();
+        let parameters = &channel_context["function"]["parameters"];
+        assert_eq!(parameters["additionalProperties"], false);
+        assert!(parameters["properties"].as_object().unwrap().is_empty());
+        assert!(parameters["required"].as_array().unwrap().is_empty());
+        assert!(parameters["properties"].get("age_restricted").is_none());
     }
 
     #[test]
@@ -639,7 +678,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
+        let channel_context = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "channel_context")
+            .unwrap();
+        assert!(channel_context["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("age_restricted")));
         assert!(tools["result"]["tools"]
             .as_array()
             .unwrap()

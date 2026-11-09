@@ -357,45 +357,10 @@ fn model_tools_from_available(
             .cloned()
             .ok_or("MCP tool missing inputSchema")?;
         if strip_scope {
-            if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-                properties.remove("guild_id");
-                properties.remove("user_id");
-                properties.remove("channel_id");
-            }
-            if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
-                required.retain(|item| {
-                    !matches!(item.as_str(), Some("guild_id" | "user_id" | "channel_id"))
-                });
-            }
+            strip_scope_arguments(&mut schema);
         }
         if *name == "channel_context" {
-            if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-                for field in [
-                    "name",
-                    "kind",
-                    "topic",
-                    "age_restricted",
-                    "guild_id",
-                    "channel_id",
-                ] {
-                    properties.remove(field);
-                }
-            }
-            if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
-                required.retain(|item| {
-                    !matches!(
-                        item.as_str(),
-                        Some(
-                            "name"
-                                | "kind"
-                                | "topic"
-                                | "age_restricted"
-                                | "guild_id"
-                                | "channel_id"
-                        )
-                    )
-                });
-            }
+            strip_channel_context_arguments(&mut schema);
         }
         model_tools.push(json!({"type":"function","function":{
             "name":name,
@@ -404,6 +369,41 @@ fn model_tools_from_available(
         }}));
     }
     Ok(model_tools)
+}
+
+fn strip_scope_arguments(schema: &mut Value) {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove("guild_id");
+        properties.remove("user_id");
+        properties.remove("channel_id");
+    }
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required
+            .retain(|item| !matches!(item.as_str(), Some("guild_id" | "user_id" | "channel_id")));
+    }
+}
+
+fn strip_channel_context_arguments(schema: &mut Value) {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        for field in [
+            "name",
+            "kind",
+            "topic",
+            "age_restricted",
+            "guild_id",
+            "channel_id",
+        ] {
+            properties.remove(field);
+        }
+    }
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|item| {
+            !matches!(
+                item.as_str(),
+                Some("name" | "kind" | "topic" | "age_restricted" | "guild_id" | "channel_id")
+            )
+        });
+    }
 }
 
 fn chat_tools_from_available(available: &[Value]) -> Result<Vec<Value>, String> {

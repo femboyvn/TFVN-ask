@@ -386,32 +386,69 @@ fn parse_csv(body: &str) -> Result<Vec<Vec<String>>, String> {
     let mut chars = body.chars().peekable();
     while let Some(ch) = chars.next() {
         if in_quotes {
-            match ch {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                    field.push('"');
-                }
-                '"' => in_quotes = false,
-                '\n' | '\r' => {
-                    return Err("An Excel cell cannot contain a line break".into());
-                }
-                _ => field.push(ch),
-            }
-            continue;
-        }
-        match ch {
-            '"' if field.is_empty() => in_quotes = true,
-            ',' => row.push(std::mem::take(&mut field)),
-            '\n' | '\r' => {
-                if ch == '\r' && chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                row.push(std::mem::take(&mut field));
-                rows.push(std::mem::take(&mut row));
-            }
-            _ => field.push(ch),
+            take_quoted_csv_char(&mut chars, &mut field, &mut in_quotes, ch)?;
+        } else {
+            take_plain_csv_char(
+                &mut chars,
+                &mut rows,
+                &mut row,
+                &mut field,
+                &mut in_quotes,
+                ch,
+            );
         }
     }
+    finish_csv(in_quotes, field, row, rows)
+}
+
+fn take_quoted_csv_char(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    field: &mut String,
+    in_quotes: &mut bool,
+    ch: char,
+) -> Result<(), String> {
+    match ch {
+        '"' if chars.peek() == Some(&'"') => {
+            chars.next();
+            field.push('"');
+        }
+        '"' => *in_quotes = false,
+        '\n' | '\r' => {
+            return Err("An Excel cell cannot contain a line break".into());
+        }
+        _ => field.push(ch),
+    }
+    Ok(())
+}
+
+fn take_plain_csv_char(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    rows: &mut Vec<Vec<String>>,
+    row: &mut Vec<String>,
+    field: &mut String,
+    in_quotes: &mut bool,
+    ch: char,
+) {
+    match ch {
+        '"' if field.is_empty() => *in_quotes = true,
+        ',' => row.push(std::mem::take(field)),
+        '\n' | '\r' => {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(field));
+            rows.push(std::mem::take(row));
+        }
+        _ => field.push(ch),
+    }
+}
+
+fn finish_csv(
+    in_quotes: bool,
+    field: String,
+    mut row: Vec<String>,
+    mut rows: Vec<Vec<String>>,
+) -> Result<Vec<Vec<String>>, String> {
     if in_quotes {
         return Err("An Excel row has an unfinished quoted cell".into());
     }
@@ -560,6 +597,31 @@ mod tests {
         }));
         assert_eq!(markdown, body);
         assert_eq!(markdown.chars().count(), body.chars().count());
+    }
+
+    #[test]
+    fn quoted_excel_cells_keep_commas_quotes_and_crlf_rows() {
+        let (_, markdown) = attached(json!({
+            "filename": "sheet.md",
+            "parts": [{
+                "kind": "excel",
+                "body": "Item,Note\r\n\"Tea, hot\",\"She said \"\"hi\"\"\"\n"
+            }]
+        }));
+        assert!(markdown.contains("| Tea, hot | She said \"hi\" |"));
+        let err = |arguments: Value| build(&arguments).unwrap_err();
+        assert_eq!(
+            err(
+                json!({"filename": "notes.md", "parts": [{"kind": "excel", "body": "Item,Note\n\"a\nb\",c"}]})
+            ),
+            "An Excel cell cannot contain a line break"
+        );
+        assert_eq!(
+            err(
+                json!({"filename": "notes.md", "parts": [{"kind": "excel", "body": "Item,Note\n\"unterminated,c"}]})
+            ),
+            "An Excel row has an unfinished quoted cell"
+        );
     }
 
     #[test]

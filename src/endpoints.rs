@@ -245,28 +245,45 @@ impl EndpointSet {
 
     fn attempts_for_model(&self, model: &str) -> Vec<Attempt> {
         let mut attempts = Vec::new();
-        for endpoint in &self.endpoints {
-            for configured in &endpoint.models {
-                if configured.eq_ignore_ascii_case(model) {
-                    attempts.push(endpoint.attempt(configured));
-                    if attempts.len() == MAX_CHAT_ATTEMPTS {
-                        return attempts;
-                    }
-                }
-            }
+        if self.push_exact_models(&mut attempts, model) {
+            return attempts;
         }
-        if attempts.is_empty() {
-            for endpoint in &self.endpoints {
-                attempts.push(endpoint.attempt_model(model));
-                if attempts.len() == MAX_CHAT_ATTEMPTS {
-                    return attempts;
-                }
-            }
+        if attempts.is_empty() && self.push_unknown_models(&mut attempts, model) {
+            return attempts;
         }
         if self.fallback_model.is_some() {
             self.push_configured_fallback(&mut attempts);
             return attempts;
         }
+        self.push_other_models(&mut attempts, model);
+        attempts
+    }
+
+    fn push_exact_models(&self, attempts: &mut Vec<Attempt>, model: &str) -> bool {
+        for endpoint in &self.endpoints {
+            for configured in &endpoint.models {
+                if configured.eq_ignore_ascii_case(model) {
+                    attempts.push(endpoint.attempt(configured));
+                    if attempts.len() == MAX_CHAT_ATTEMPTS {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn push_unknown_models(&self, attempts: &mut Vec<Attempt>, model: &str) -> bool {
+        for endpoint in &self.endpoints {
+            attempts.push(endpoint.attempt_model(model));
+            if attempts.len() == MAX_CHAT_ATTEMPTS {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_other_models(&self, attempts: &mut Vec<Attempt>, model: &str) {
         for endpoint in &self.endpoints {
             for configured in &endpoint.models {
                 if configured.eq_ignore_ascii_case(model) {
@@ -274,11 +291,10 @@ impl EndpointSet {
                 }
                 attempts.push(endpoint.attempt(configured));
                 if attempts.len() == MAX_CHAT_ATTEMPTS {
-                    return attempts;
+                    return;
                 }
             }
         }
-        attempts
     }
 
     fn attempts_for_provider(&self, provider: &str, model: &str) -> Vec<Attempt> {
@@ -819,40 +835,60 @@ fn tag_name_candidates(provider: &str, model: &str) -> Vec<String> {
     let providers = provider_forms(provider);
     let forms = model_forms(provider, model);
     let mut tags = Vec::new();
-    for name in &providers {
-        for form in &forms {
-            push_tag(&mut tags, name, form);
+    push_provider_model_tags(&mut tags, &providers, &forms);
+    push_compact_model_tags(&mut tags, &providers, &forms);
+    push_dropped_model_tags(&mut tags, &providers, &dropped_model_forms(&forms));
+    push_truncated_tags(&mut tags, &providers, model);
+    tags
+}
+
+fn push_provider_model_tags(tags: &mut Vec<String>, providers: &[String], forms: &[String]) {
+    for name in providers {
+        for form in forms {
+            push_tag(tags, name, form);
         }
     }
-    for name in &providers {
-        for form in &forms {
+}
+
+fn push_compact_model_tags(tags: &mut Vec<String>, providers: &[String], forms: &[String]) {
+    for name in providers {
+        for form in forms {
             let compact = compact_model(form);
             if compact != *form {
-                push_tag(&mut tags, name, &compact);
+                push_tag(tags, name, &compact);
             }
         }
     }
+}
+
+fn dropped_model_forms(forms: &[String]) -> Vec<String> {
     let mut dropped = Vec::new();
-    for form in &forms {
+    for form in forms {
         for shorter in drop_leading_tokens(form) {
             push_unique(&mut dropped, shorter);
         }
     }
-    for form in &dropped {
-        for name in &providers {
-            push_tag(&mut tags, name, form);
+    dropped
+}
+
+fn push_dropped_model_tags(tags: &mut Vec<String>, providers: &[String], dropped: &[String]) {
+    for form in dropped {
+        for name in providers {
+            push_tag(tags, name, form);
         }
         let compact = compact_model(form);
         if compact != *form {
-            for name in &providers {
-                push_tag(&mut tags, name, &compact);
+            for name in providers {
+                push_tag(tags, name, &compact);
             }
         }
     }
-    for name in &providers {
-        push_truncated(&mut tags, name, model);
+}
+
+fn push_truncated_tags(tags: &mut Vec<String>, providers: &[String], model: &str) {
+    for name in providers {
+        push_truncated(tags, name, model);
     }
-    tags
 }
 
 /// Full name, then the part after the first hyphen, then the part before it.

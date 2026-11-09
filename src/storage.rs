@@ -64,38 +64,8 @@ impl ConversationStore {
         let mut histories = BTreeMap::new();
         if let Some(Value::Object(data)) = read_json(&path) {
             for (key, value) in data {
-                let Some(items) = value.as_array() else {
-                    continue;
-                };
-                if items.len() % 2 != 0 {
-                    continue;
-                }
-                let mut messages = Vec::with_capacity(items.len());
-                for (index, item) in items.iter().enumerate() {
-                    let expected_role = if index % 2 == 0 { "user" } else { "assistant" };
-                    let Some(role) = item.get("role").and_then(Value::as_str) else {
-                        break;
-                    };
-                    let Some(content) = item.get("content").and_then(Value::as_str) else {
-                        break;
-                    };
-                    if role != expected_role || content.trim().is_empty() {
-                        break;
-                    }
-                    messages.push(ChatMessage::new(role, content));
-                }
-                if messages.len() == items.len() {
-                    histories.insert(
-                        key,
-                        messages
-                            .into_iter()
-                            .rev()
-                            .take(MAX_HISTORY_MESSAGES)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect(),
-                    );
+                if let Some(messages) = conversation_messages(&value) {
+                    histories.insert(key, messages);
                 }
             }
         }
@@ -132,6 +102,43 @@ impl ConversationStore {
         });
         save_json(&self.path, &self.histories)
     }
+}
+
+fn conversation_messages(value: &Value) -> Option<Vec<ChatMessage>> {
+    let items = value.as_array()?;
+    if items.len() % 2 != 0 {
+        return None;
+    }
+    let mut messages = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        messages.push(history_message(index, item)?);
+    }
+    Some(trim_history(messages))
+}
+
+fn history_message(index: usize, item: &Value) -> Option<ChatMessage> {
+    let expected_role = if index.is_multiple_of(2) {
+        "user"
+    } else {
+        "assistant"
+    };
+    let role = item.get("role").and_then(Value::as_str)?;
+    let content = item.get("content").and_then(Value::as_str)?;
+    if role != expected_role || content.trim().is_empty() {
+        return None;
+    }
+    Some(ChatMessage::new(role, content))
+}
+
+fn trim_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .rev()
+        .take(MAX_HISTORY_MESSAGES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,44 +178,9 @@ impl MemoryStore {
         let mut entries = BTreeMap::new();
         if let Some(Value::Object(data)) = read_json(&path) {
             for (key, value) in data {
-                if !valid_member_key(&key) {
-                    continue;
+                if let Some(entry) = memory_entry(&key, &value) {
+                    entries.insert(key, entry);
                 }
-                let Some(enabled) = value.get("enabled").and_then(Value::as_bool) else {
-                    continue;
-                };
-                let empty = serde_json::Map::new();
-                let raw = match value.get("preferences") {
-                    Some(Value::Object(raw)) => raw,
-                    None => &empty,
-                    _ => continue,
-                };
-                let mut preferences = Preferences::default();
-                for field in ["nickname", "pronouns", "reply_style"] {
-                    if let Some(clean) =
-                        validate_memory_value(field, raw.get(field).unwrap_or(&Value::Null))
-                    {
-                        match field {
-                            "nickname" => preferences.nickname = Some(clean),
-                            "pronouns" => preferences.pronouns = Some(clean),
-                            _ => preferences.reply_style = Some(clean),
-                        }
-                    }
-                }
-                if let Some(interests) = raw.get("interests").and_then(Value::as_array) {
-                    preferences.interests = interests
-                        .iter()
-                        .take(10)
-                        .filter_map(|item| validate_memory_value("interest", item))
-                        .collect();
-                }
-                entries.insert(
-                    key,
-                    MemoryEntry {
-                        enabled,
-                        preferences,
-                    },
-                );
             }
         }
         Self { path, entries }
@@ -301,6 +273,47 @@ impl MemoryStore {
             );
         }
         save_json(&self.path, &self.entries)
+    }
+}
+
+fn memory_entry(key: &str, value: &Value) -> Option<MemoryEntry> {
+    if !valid_member_key(key) {
+        return None;
+    }
+    let enabled = value.get("enabled").and_then(Value::as_bool)?;
+    let preferences = match value.get("preferences") {
+        Some(Value::Object(raw)) => preferences_from_fields(raw),
+        None => Preferences::default(),
+        _ => return None,
+    };
+    Some(MemoryEntry {
+        enabled,
+        preferences,
+    })
+}
+
+fn preferences_from_fields(raw: &serde_json::Map<String, Value>) -> Preferences {
+    let mut preferences = Preferences::default();
+    for field in ["nickname", "pronouns", "reply_style"] {
+        if let Some(clean) = validate_memory_value(field, raw.get(field).unwrap_or(&Value::Null)) {
+            assign_preference(&mut preferences, field, clean);
+        }
+    }
+    if let Some(interests) = raw.get("interests").and_then(Value::as_array) {
+        preferences.interests = interests
+            .iter()
+            .take(10)
+            .filter_map(|item| validate_memory_value("interest", item))
+            .collect();
+    }
+    preferences
+}
+
+fn assign_preference(preferences: &mut Preferences, field: &str, clean: String) {
+    match field {
+        "nickname" => preferences.nickname = Some(clean),
+        "pronouns" => preferences.pronouns = Some(clean),
+        _ => preferences.reply_style = Some(clean),
     }
 }
 
@@ -426,6 +439,48 @@ mod tests {
         assert!(!reopened.is_enabled("1:2"));
         assert!(reopened.preferences("1:2").is_empty());
         let _ = fs::remove_file(file);
+    }
+
+    #[test]
+    fn load_keeps_preferences_and_drops_a_broken_history_row() {
+        let memories = path("preference-fields.json");
+        fs::write(
+            &memories,
+            r#"{"9:8":{"enabled":true,"preferences":{"nickname":"Momo","pronouns":"they","reply_style":"brief","interests":["crochet","http://private.example"]}},"1:2":{"enabled":false,"preferences":[]},"nope":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let store = MemoryStore::load(memories.clone());
+        let prefs = store.preferences("9:8");
+        assert_eq!(prefs.nickname.as_deref(), Some("Momo"));
+        assert_eq!(prefs.pronouns.as_deref(), Some("they"));
+        assert_eq!(prefs.reply_style.as_deref(), Some("brief"));
+        assert_eq!(prefs.interests, ["crochet"]);
+        assert!(store.is_enabled("1:2"));
+        assert!(store.is_enabled("nope"));
+        let _ = fs::remove_file(memories);
+
+        let history = path("history-edges.json");
+        let mut turns = Vec::new();
+        for index in 0..6 {
+            turns.push(format!(r#"{{"role":"user","content":"u{index}"}}"#));
+            turns.push(format!(r#"{{"role":"assistant","content":"a{index}"}}"#));
+        }
+        fs::write(
+            &history,
+            format!(
+                r#"{{"1:2:9":[{kept}],"1:2:1":[{{"role":"assistant","content":"nope"}},{{"role":"user","content":"x"}}],"1:2:2":[{{"role":"user","content":"  "}},{{"role":"assistant","content":"y"}}]}}"#,
+                kept = turns.join(",")
+            ),
+        )
+        .unwrap();
+        let store = ConversationStore::load(history.clone());
+        let kept = store.get("1:2:9");
+        assert_eq!(kept.len(), 10);
+        assert_eq!(kept[0].content, "u1");
+        assert_eq!(kept.last().expect("newest turn").content, "a5");
+        assert!(store.get("1:2:1").is_empty());
+        assert!(store.get("1:2:2").is_empty());
+        let _ = fs::remove_file(history);
     }
 
     #[test]

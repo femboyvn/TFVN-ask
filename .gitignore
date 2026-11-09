@@ -1,4 +1,5 @@
 .env
+.env.sonar
 endpoints.json
 .knownsphere_conversations.json
 .knownsphere_memories.json
@@ -6,3 +7,4 @@ endpoints.json
 .knownsphere_model_locks.json
 *.json.tmp
 target/
+coverage/

@@ -134,184 +134,204 @@ pub fn tool_definitions() -> Vec<Value> {
 
 pub async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Value, String> {
     match name {
-        "weather" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Weather tool arguments must be an object")?;
-            if object
-                .keys()
-                .any(|key| !matches!(key.as_str(), "city" | "day" | "hour"))
-            {
-                return Err("Unknown weather tool argument".into());
-            }
-            let city = arguments
-                .get("city")
-                .and_then(Value::as_str)
-                .ok_or("Missing city")?;
-            let day = match object.get("day") {
-                Some(Value::String(day)) => Some(day.as_str()),
-                None => None,
-                _ => return Err("Weather day must be today, tomorrow, or YYYY-MM-DD".into()),
-            };
-            let hour = match object.get("hour") {
-                Some(value) => Some(
-                    value
-                        .as_u64()
-                        .filter(|hour| *hour <= 23)
-                        .ok_or("Weather hour must be 0 through 23")? as u8,
-                ),
-                None => None,
-            };
-            if hour.is_some() && day.is_none() {
-                return Err("Specify a day when asking for an event hour".into());
-            }
-            weather(client, city, day, hour).await
-        }
-        "quote" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Quote tool arguments must be an object")?;
-            if object.keys().any(|key| key != "kind") {
-                return Err(
-                    "Quote API has no topic filter; request a random or daily quote".into(),
-                );
-            }
-            let kind = match object.get("kind") {
-                Some(Value::String(kind)) => kind.as_str(),
-                None => "random",
-                _ => return Err("Quote kind must be random or daily".into()),
-            };
-            quote(client, kind).await
-        }
-        "current_time" => {
-            if arguments
-                .as_object()
-                .is_none_or(|object| !object.is_empty())
-            {
-                return Err("Current time takes no arguments".into());
-            }
-            current_time()
-        }
-        "calculate" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Calculation arguments must be an object")?;
-            if object.keys().any(|key| key != "expression") {
-                return Err("Unknown calculation argument".into());
-            }
-            let expression = object
-                .get("expression")
-                .and_then(Value::as_str)
-                .ok_or("Missing expression")?;
-            let result = calculator::evaluate(expression)?;
-            Ok(json!({"expression":expression,"result":result}))
-        }
-        "plot" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Plot arguments must be an object")?;
-            if object.keys().any(|key| !plot::accepts_argument(key)) {
-                return Err("Unknown plot argument".into());
-            }
-            plot::render(arguments).await
-        }
-        "roll_dice" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Dice arguments must be an object")?;
-            if object
-                .keys()
-                .any(|key| !matches!(key.as_str(), "count" | "sides" | "modifier"))
-            {
-                return Err("Unknown dice argument".into());
-            }
-            let count = match object.get("count") {
-                Some(value) => value
-                    .as_u64()
-                    .filter(|n| (1..=20).contains(n))
-                    .ok_or("Dice count must be 1 through 20")?,
-                None => 1,
-            };
-            let sides = match object.get("sides") {
-                Some(value) => value
-                    .as_u64()
-                    .filter(|n| (2..=1000).contains(n))
-                    .ok_or("Dice sides must be 2 through 1000")?,
-                None => 6,
-            };
-            let modifier = match object.get("modifier") {
-                Some(value) => value
-                    .as_i64()
-                    .filter(|n| (-1000..=1000).contains(n))
-                    .ok_or("Dice modifier must be -1000 through 1000")?,
-                None => 0,
-            };
-            let mut rng = OsRng;
-            let rolls = (0..count)
-                .map(|_| rng.gen_range(1..=sides))
-                .collect::<Vec<_>>();
-            let total = rolls.iter().sum::<u64>() as i64 + modifier;
-            Ok(json!({"count":count,"sides":sides,"modifier":modifier,"rolls":rolls,"total":total}))
-        }
-        "define_word" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Definition arguments must be an object")?;
-            if object.keys().any(|key| key != "word") {
-                return Err("Unknown definition argument".into());
-            }
-            let word = object
-                .get("word")
-                .and_then(Value::as_str)
-                .ok_or("Missing word")?;
-            knowledge::define_word(client, word).await
-        }
-        "search_encyclopedia" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Encyclopedia arguments must be an object")?;
-            if object.keys().any(|key| key != "query") {
-                return Err("Unknown encyclopedia argument".into());
-            }
-            let query = object
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or("Missing query")?;
-            knowledge::search_encyclopedia(client, query).await
-        }
-        "export_file" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Export arguments must be an object")?;
-            if object.keys().any(|key| !export::accepts_argument(key)) {
-                return Err("Unknown export argument".into());
-            }
-            export::build(arguments)
-        }
-        "plan" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Plan arguments must be an object")?;
-            if object.keys().any(|key| !plan::accepts_argument(key)) {
-                return Err("Unknown plan argument".into());
-            }
-            plan::build(arguments)
-        }
-        "plan_ask" => {
-            let object = arguments
-                .as_object()
-                .ok_or("Plan ask arguments must be an object")?;
-            if object
-                .keys()
-                .any(|key| !matches!(key.as_str(), "question" | "options"))
-            {
-                return Err("Unknown plan ask argument".into());
-            }
-            plan::ask(arguments)
-        }
+        "weather" => call_weather(client, arguments).await,
+        "quote" => call_quote(client, arguments).await,
+        "current_time" => call_current_time(arguments),
+        "calculate" => call_calculate(arguments),
+        "plot" => call_plot(arguments).await,
+        "roll_dice" => call_roll_dice(arguments),
+        "define_word" => call_define_word(client, arguments).await,
+        "search_encyclopedia" => call_search_encyclopedia(client, arguments).await,
+        "export_file" => call_export_file(arguments),
+        "plan" => call_plan(arguments),
+        "plan_ask" => call_plan_ask(arguments),
         "channel_context" => channel_context(arguments),
         _ => Err("Unknown skill tool".into()),
     }
+}
+
+async fn call_weather(client: &Client, arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Weather tool arguments must be an object")?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "city" | "day" | "hour"))
+    {
+        return Err("Unknown weather tool argument".into());
+    }
+    let city = arguments
+        .get("city")
+        .and_then(Value::as_str)
+        .ok_or("Missing city")?;
+    let day = match object.get("day") {
+        Some(Value::String(day)) => Some(day.as_str()),
+        None => None,
+        _ => return Err("Weather day must be today, tomorrow, or YYYY-MM-DD".into()),
+    };
+    let hour = match object.get("hour") {
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|hour| *hour <= 23)
+                .ok_or("Weather hour must be 0 through 23")? as u8,
+        ),
+        None => None,
+    };
+    if hour.is_some() && day.is_none() {
+        return Err("Specify a day when asking for an event hour".into());
+    }
+    weather(client, city, day, hour).await
+}
+
+async fn call_quote(client: &Client, arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Quote tool arguments must be an object")?;
+    if object.keys().any(|key| key != "kind") {
+        return Err("Quote API has no topic filter; request a random or daily quote".into());
+    }
+    let kind = match object.get("kind") {
+        Some(Value::String(kind)) => kind.as_str(),
+        None => "random",
+        _ => return Err("Quote kind must be random or daily".into()),
+    };
+    quote(client, kind).await
+}
+
+fn call_current_time(arguments: &Value) -> Result<Value, String> {
+    if arguments
+        .as_object()
+        .is_none_or(|object| !object.is_empty())
+    {
+        return Err("Current time takes no arguments".into());
+    }
+    current_time()
+}
+
+fn call_calculate(arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Calculation arguments must be an object")?;
+    if object.keys().any(|key| key != "expression") {
+        return Err("Unknown calculation argument".into());
+    }
+    let expression = object
+        .get("expression")
+        .and_then(Value::as_str)
+        .ok_or("Missing expression")?;
+    let result = calculator::evaluate(expression)?;
+    Ok(json!({"expression":expression,"result":result}))
+}
+
+async fn call_plot(arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Plot arguments must be an object")?;
+    if object.keys().any(|key| !plot::accepts_argument(key)) {
+        return Err("Unknown plot argument".into());
+    }
+    plot::render(arguments).await
+}
+
+fn call_roll_dice(arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Dice arguments must be an object")?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "count" | "sides" | "modifier"))
+    {
+        return Err("Unknown dice argument".into());
+    }
+    let count = match object.get("count") {
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (1..=20).contains(n))
+            .ok_or("Dice count must be 1 through 20")?,
+        None => 1,
+    };
+    let sides = match object.get("sides") {
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (2..=1000).contains(n))
+            .ok_or("Dice sides must be 2 through 1000")?,
+        None => 6,
+    };
+    let modifier = match object.get("modifier") {
+        Some(value) => value
+            .as_i64()
+            .filter(|n| (-1000..=1000).contains(n))
+            .ok_or("Dice modifier must be -1000 through 1000")?,
+        None => 0,
+    };
+    let mut rng = OsRng;
+    let rolls = (0..count)
+        .map(|_| rng.gen_range(1..=sides))
+        .collect::<Vec<_>>();
+    let total = rolls.iter().sum::<u64>() as i64 + modifier;
+    Ok(json!({"count":count,"sides":sides,"modifier":modifier,"rolls":rolls,"total":total}))
+}
+
+async fn call_define_word(client: &Client, arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Definition arguments must be an object")?;
+    if object.keys().any(|key| key != "word") {
+        return Err("Unknown definition argument".into());
+    }
+    let word = object
+        .get("word")
+        .and_then(Value::as_str)
+        .ok_or("Missing word")?;
+    knowledge::define_word(client, word).await
+}
+
+async fn call_search_encyclopedia(client: &Client, arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Encyclopedia arguments must be an object")?;
+    if object.keys().any(|key| key != "query") {
+        return Err("Unknown encyclopedia argument".into());
+    }
+    let query = object
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or("Missing query")?;
+    knowledge::search_encyclopedia(client, query).await
+}
+
+fn call_export_file(arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Export arguments must be an object")?;
+    if object.keys().any(|key| !export::accepts_argument(key)) {
+        return Err("Unknown export argument".into());
+    }
+    export::build(arguments)
+}
+
+fn call_plan(arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Plan arguments must be an object")?;
+    if object.keys().any(|key| !plan::accepts_argument(key)) {
+        return Err("Unknown plan argument".into());
+    }
+    plan::build(arguments)
+}
+
+fn call_plan_ask(arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or("Plan ask arguments must be an object")?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "question" | "options"))
+    {
+        return Err("Unknown plan ask argument".into());
+    }
+    plan::ask(arguments)
 }
 
 const CHANNEL_NAME_CHARS: usize = 100;

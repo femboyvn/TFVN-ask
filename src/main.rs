@@ -231,6 +231,14 @@ struct GeneratedReply {
     ask: Option<plan::PlanAsk>,
 }
 
+#[derive(Default)]
+struct ChatToolRound {
+    used_weather: bool,
+    images: Vec<Vec<u8>>,
+    files: Vec<(String, Vec<u8>)>,
+    ask: Option<plan::PlanAsk>,
+}
+
 impl Config {
     fn load() -> Result<Self, String> {
         let _ = dotenvy::dotenv();
@@ -526,141 +534,141 @@ impl State {
     > {
         // Chat tools are read-only, so a failed later round retries from the original messages.
         let mut messages = base_messages.to_vec();
-        let mut used_weather = false;
-        let mut images = Vec::new();
-        let mut files = Vec::new();
-        let mut ask = None;
+        let mut round = ChatToolRound::default();
         for _ in 0..4 {
-            let mut empty_tries = 0u32;
-            let payload = loop {
-                let payload = self
-                    .post_chat_attempt(&attempt, &messages, Some(self.memory_mcp.chat_tools()), 90)
-                    .await?;
-                let assistant = payload
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .and_then(|choices| choices.first())
-                    .and_then(|choice| choice.get("message"));
-                let Some(assistant) = assistant else {
-                    return Err("The AI endpoint returned no completion choices.".into());
-                };
-                let has_calls = assistant
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|calls| !calls.is_empty());
-                if has_calls || extract_result_text(&payload).is_ok() {
-                    break payload;
-                }
-                let error = extract_result_text(&payload).unwrap_err();
-                if !is_empty_completion(&error) {
-                    return Err(error);
-                }
-                empty_tries += 1;
-                if empty_tries >= EMPTY_COMPLETION_TRIES {
-                    eprintln!(
-                        "Chat attempt {} returned an empty response ({}).",
-                        attempt.label(),
-                        empty_completion_detail(&payload)
-                    );
-                    return Err(error);
-                }
-                eprintln!(
-                    "Chat attempt {} returned an empty response. Retrying.",
-                    attempt.label()
-                );
-            };
-            let assistant = payload
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first())
-                .and_then(|choice| choice.get("message"))
-                .ok_or("The AI endpoint returned no completion choices.")?;
-            let calls = assistant.get("tool_calls").and_then(Value::as_array);
-            if let Some(calls) = calls.filter(|calls| !calls.is_empty()) {
-                if calls.len() > 4 {
-                    return Err("The AI requested too many tools at once.".into());
-                }
-                messages.push(json!({
-                    "role":"assistant",
-                    "content":assistant.get("content").cloned().unwrap_or(Value::Null),
-                    "tool_calls":calls
-                }));
-                for call in calls {
-                    let id = call
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .ok_or("AI tool call has no ID")?;
-                    let function = call.get("function").ok_or("AI tool call has no function")?;
-                    let name = function.get("name").and_then(Value::as_str).unwrap_or("");
-                    let raw_arguments = function
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}");
-                    let result = if name == "channel_context" {
-                        self.memory_mcp
-                            .call_chat_tool(name, skills::channel_context_arguments(channel_facts))
-                            .await
-                    } else {
-                        match serde_json::from_str::<Value>(raw_arguments) {
-                            Ok(arguments) if arguments.is_object() => {
-                                self.memory_mcp.call_chat_tool(name, arguments).await
-                            }
-                            _ => Err("Invalid tool arguments".into()),
-                        }
-                    };
-                    let content = match result {
-                        Ok(mut value) => {
-                            used_weather |= name == "weather";
-                            if name == "plot" {
-                                match plot::detach_image(&mut value) {
-                                    Ok(Some(bytes)) => images.push(bytes),
-                                    Ok(None) => {}
-                                    Err(error) => value = json!({"error": error}),
-                                }
-                            }
-                            if name == "plan_ask" {
-                                ask = plan::attached_ask(&value);
-                            }
-                            if name == "export_file" || name == "plan" {
-                                match export::detach_file(&mut value) {
-                                    Ok(Some((filename, bytes))) => {
-                                        if export::can_attach_export(images.len(), files.len()) {
-                                            let used: Vec<&str> = files
-                                                .iter()
-                                                .map(|(name, _): &(String, Vec<u8>)| name.as_str())
-                                                .collect();
-                                            let filename =
-                                                export::unique_filename(&used, &filename);
-                                            if let Some(object) = value.as_object_mut() {
-                                                object.insert(
-                                                    "filename".into(),
-                                                    json!(filename.clone()),
-                                                );
-                                            }
-                                            files.push((filename, bytes));
-                                        } else {
-                                            value = json!({"error": "Only 10 files can be attached to one reply."});
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => value = json!({"error": error}),
-                                }
-                            }
-                            value.to_string()
-                        }
-                        Err(error) => json!({"error":error}).to_string(),
-                    };
-                    messages.push(json!({"role":"tool","tool_call_id":id,"content":content}));
-                }
-            } else {
-                let mut response = extract_result_text(&payload)?;
-                if used_weather && !response.to_ascii_lowercase().contains("open-meteo") {
-                    response.push_str("\n\nWeather data: Open-Meteo (https://open-meteo.com/).");
-                }
-                return Ok((response, images, files, ask));
+            let payload = self.next_usable_payload(&attempt, &messages).await?;
+            if let Some(response) = self
+                .finish_chat_payload(&payload, channel_facts, &mut messages, &mut round)
+                .await?
+            {
+                return Ok((response, round.images, round.files, round.ask));
             }
         }
         Err("The AI made too many consecutive tool requests.".into())
+    }
+
+    async fn next_usable_payload(
+        &self,
+        attempt: &endpoints::Attempt,
+        messages: &[Value],
+    ) -> Result<Value, String> {
+        let mut empty_tries = 0u32;
+        loop {
+            let payload = self
+                .post_chat_attempt(attempt, messages, Some(self.memory_mcp.chat_tools()), 90)
+                .await?;
+            if usable_completion(&payload)? {
+                return Ok(payload);
+            }
+            let error = extract_result_text(&payload).unwrap_err();
+            if !is_empty_completion(&error) {
+                return Err(error);
+            }
+            empty_tries += 1;
+            if empty_tries >= EMPTY_COMPLETION_TRIES {
+                eprintln!(
+                    "Chat attempt {} returned an empty response ({}).",
+                    attempt.label(),
+                    empty_completion_detail(&payload)
+                );
+                return Err(error);
+            }
+            eprintln!(
+                "Chat attempt {} returned an empty response. Retrying.",
+                attempt.label()
+            );
+        }
+    }
+
+    async fn finish_chat_payload(
+        &self,
+        payload: &Value,
+        channel_facts: &skills::ChannelFacts,
+        messages: &mut Vec<Value>,
+        round: &mut ChatToolRound,
+    ) -> Result<Option<String>, String> {
+        let assistant =
+            assistant_message(payload).ok_or("The AI endpoint returned no completion choices.")?;
+        let calls = assistant.get("tool_calls").and_then(Value::as_array);
+        if let Some(calls) = calls.filter(|calls| !calls.is_empty()) {
+            self.record_tool_round(messages, assistant, calls, channel_facts, round)
+                .await?;
+            Ok(None)
+        } else {
+            Ok(Some(text_with_weather_credit(payload, round.used_weather)?))
+        }
+    }
+
+    async fn record_tool_round(
+        &self,
+        messages: &mut Vec<Value>,
+        assistant: &Value,
+        calls: &[Value],
+        channel_facts: &skills::ChannelFacts,
+        round: &mut ChatToolRound,
+    ) -> Result<(), String> {
+        if calls.len() > 4 {
+            return Err("The AI requested too many tools at once.".into());
+        }
+        messages.push(json!({
+            "role":"assistant",
+            "content":assistant.get("content").cloned().unwrap_or(Value::Null),
+            "tool_calls":calls
+        }));
+        for call in calls {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("AI tool call has no ID")?;
+            let content = self.one_tool_content(call, channel_facts, round).await?;
+            messages.push(json!({"role":"tool","tool_call_id":id,"content":content}));
+        }
+        Ok(())
+    }
+
+    async fn one_tool_content(
+        &self,
+        call: &Value,
+        channel_facts: &skills::ChannelFacts,
+        round: &mut ChatToolRound,
+    ) -> Result<String, String> {
+        let function = call.get("function").ok_or("AI tool call has no function")?;
+        let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+        let raw_arguments = function
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
+        let result = self
+            .invoke_chat_tool(name, raw_arguments, channel_facts)
+            .await;
+        Ok(match result {
+            Ok(mut value) => {
+                round.used_weather |= name == "weather";
+                collect_tool_payload(name, &mut value, round);
+                value.to_string()
+            }
+            Err(error) => json!({"error":error}).to_string(),
+        })
+    }
+
+    async fn invoke_chat_tool(
+        &self,
+        name: &str,
+        raw_arguments: &str,
+        channel_facts: &skills::ChannelFacts,
+    ) -> Result<Value, String> {
+        if name == "channel_context" {
+            return self
+                .memory_mcp
+                .call_chat_tool(name, skills::channel_context_arguments(channel_facts))
+                .await;
+        }
+        match serde_json::from_str::<Value>(raw_arguments) {
+            Ok(arguments) if arguments.is_object() => {
+                self.memory_mcp.call_chat_tool(name, arguments).await
+            }
+            _ => Err("Invalid tool arguments".into()),
+        }
     }
 
     async fn generate_thread_title(&self, question: &str) -> String {
@@ -826,6 +834,76 @@ fn is_empty_completion(error: &str) -> bool {
     error == "The AI endpoint returned an empty response."
 }
 
+fn assistant_message(payload: &Value) -> Option<&Value> {
+    payload
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+}
+
+fn usable_completion(payload: &Value) -> Result<bool, String> {
+    let Some(assistant) = assistant_message(payload) else {
+        return Err("The AI endpoint returned no completion choices.".into());
+    };
+    let has_calls = assistant
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty());
+    if has_calls || extract_result_text(payload).is_ok() {
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn text_with_weather_credit(payload: &Value, used_weather: bool) -> Result<String, String> {
+    let mut response = extract_result_text(payload)?;
+    if used_weather && !response.to_ascii_lowercase().contains("open-meteo") {
+        response.push_str("\n\nWeather data: Open-Meteo (https://open-meteo.com/).");
+    }
+    Ok(response)
+}
+
+fn collect_tool_payload(name: &str, value: &mut Value, round: &mut ChatToolRound) {
+    if name == "plot" {
+        match plot::detach_image(value) {
+            Ok(Some(bytes)) => round.images.push(bytes),
+            Ok(None) => {}
+            Err(error) => *value = json!({"error": error}),
+        }
+    }
+    if name == "plan_ask" {
+        round.ask = plan::attached_ask(value);
+    }
+    if name == "export_file" || name == "plan" {
+        attach_export_or_plan(value, round);
+    }
+}
+
+fn attach_export_or_plan(value: &mut Value, round: &mut ChatToolRound) {
+    match export::detach_file(value) {
+        Ok(Some((filename, bytes))) => {
+            if export::can_attach_export(round.images.len(), round.files.len()) {
+                let used: Vec<&str> = round
+                    .files
+                    .iter()
+                    .map(|(name, _): &(String, Vec<u8>)| name.as_str())
+                    .collect();
+                let filename = export::unique_filename(&used, &filename);
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("filename".into(), json!(filename.clone()));
+                }
+                round.files.push((filename, bytes));
+            } else {
+                *value = json!({"error": "Only 10 files can be attached to one reply."});
+            }
+        }
+        Ok(None) => {}
+        Err(error) => *value = json!({"error": error}),
+    }
+}
+
 /// Field names and finish reason only. Completion text stays out of the log.
 fn empty_completion_detail(payload: &Value) -> String {
     let choice = payload
@@ -957,6 +1035,129 @@ fn split_plan_request(text: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn reply_continuation(prompt: &str) -> &str {
+    if prompt.is_empty() {
+        "Continue from the message I replied to."
+    } else {
+        prompt
+    }
+}
+
+fn rewrite_plan_topic(
+    starter_view: &mut ForumMessage,
+    current: &mut ForumMessage,
+) -> Option<PlanPhase> {
+    let phase = forum_plan_phase(&starter_view.content, current.id == starter_view.id);
+    if let Some(topic) = phase.and_then(|_| plan_topic_text(&starter_view.content)) {
+        starter_view.content.clone_from(&topic);
+        if current.id == starter_view.id {
+            current.content = topic;
+        }
+    }
+    phase
+}
+
+fn prompt_plan_phase(plan_request: PlanRequest, earlier_user_texts: &[&str]) -> Option<PlanPhase> {
+    match plan_request {
+        PlanRequest::Opening => Some(PlanPhase::Opening),
+        PlanRequest::Off => None,
+        PlanRequest::FollowReply => {
+            if reply_continues_plan(earlier_user_texts) {
+                Some(PlanPhase::Continue)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn prompt_memory_text(
+    phase: Option<PlanPhase>,
+    message_content: &str,
+    user_prompt: &str,
+) -> String {
+    if phase == Some(PlanPhase::Opening) {
+        clean_discord_content(message_content)
+    } else {
+        user_prompt.to_owned()
+    }
+}
+
+async fn prompt_reference_context(ctx: &Context, message: &Message, include: bool) -> Vec<Message> {
+    if !include {
+        return Vec::new();
+    }
+    let mut chain = collect_reference_chain(ctx, message).await;
+    if !chain.is_empty() {
+        chain.remove(0);
+    }
+    chain.reverse();
+    chain
+}
+
+async fn send_forum_answer(
+    ctx: &Context,
+    message: &Message,
+    generated: &GeneratedReply,
+) -> BotResult<()> {
+    let (body, choices) = outgoing_reply(
+        &generated.text,
+        generated.ask.as_ref(),
+        !generated.files.is_empty(),
+    );
+    let visible = visible_reply(
+        &body,
+        &generated.label,
+        !generated.images.is_empty(),
+        !generated.files.is_empty(),
+    );
+    let asker = message.author.id.get();
+    for (index, chunk) in split_discord_message(&visible).into_iter().enumerate() {
+        if index == 0 {
+            reply_with_retry(
+                ctx,
+                message,
+                chunk,
+                &generated.images,
+                &generated.files,
+                choices
+                    .as_deref()
+                    .map(|options| choice_controls(asker, options)),
+            )
+            .await?;
+        } else {
+            reply(ctx, message, chunk).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_prompt_chunks(
+    ctx: &Context,
+    message: &Message,
+    visible: &str,
+    generated: &GeneratedReply,
+    choices: Option<&[String]>,
+) -> BotResult<()> {
+    let asker = message.author.id.get();
+    for (index, chunk) in split_discord_message(visible).into_iter().enumerate() {
+        if index == 0 {
+            reply_with_retry(
+                ctx,
+                message,
+                chunk,
+                &generated.images,
+                &generated.files,
+                choices.map(|options| choice_controls(asker, options)),
+            )
+            .await?;
+        } else {
+            send_plain(ctx, message, chunk).await?;
+        }
+    }
+    Ok(())
 }
 
 fn plan_topic(remainder: &str) -> &str {
@@ -1834,6 +2035,31 @@ struct ChoiceTurn<'a> {
     updated_content: &'a str,
 }
 
+struct OpenedForum {
+    guild: u64,
+    current: ForumMessage,
+    typed_for_memory: String,
+    starter: Message,
+    recent: Vec<ForumMessage>,
+    bot_id: u64,
+    thread: GuildChannel,
+}
+
+struct ForumReady {
+    guild: u64,
+    user: u64,
+    model: String,
+    phase: Option<PlanPhase>,
+    history: Vec<forum::ForumContextTurn>,
+    fetch_plan: forum::FetchPlan,
+    current: ForumMessage,
+    starter_content: String,
+    starter_view: ForumMessage,
+    typed_for_memory: String,
+    thread: GuildChannel,
+    lock_key: String,
+}
+
 struct Handler {
     state: Arc<State>,
 }
@@ -1880,148 +2106,46 @@ impl Handler {
         message: &Message,
         repeat: bool,
     ) -> BotResult<()> {
-        let Some(forum) = &self.state.forum else {
+        let Some(ready) = self.begin_forum_answer(ctx, message, repeat).await? else {
             return Ok(());
         };
-        let Some(guild) = message.guild_id else {
-            return Ok(());
-        };
-        let mut current = ForumMessage::from(message);
-        let typed_for_memory = current.content.clone();
-        if current.content.is_empty() && current.attachments.is_empty() {
-            return Ok(());
-        }
-        let starter = if message.id.get() == message.channel_id.get() {
-            message.clone()
-        } else {
-            message
-                .channel_id
-                .message(
-                    &ctx.http,
-                    serenity::all::MessageId::new(message.channel_id.get()),
-                )
-                .await?
-        };
-        if starter.author.bot {
-            return Ok(());
-        }
-        let recent = message
-            .channel_id
-            .messages(&ctx.http, GetMessages::new().limit(100))
-            .await?;
-        let recent = recent.iter().map(ForumMessage::from).collect::<Vec<_>>();
-        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
-        // A 🔄 retry is an explicit second answer. The one-answer guard stays on for new messages.
-        if !repeat && forum::has_answer_for(message.id.get(), &recent, bot_id) {
-            return Ok(());
-        }
-        let member_key = format!("{}:{}", guild.get(), message.author.id.get());
-        let remaining = self.state.cooldown_remaining(&member_key).await;
-        if remaining > 0 {
-            return reply(
-                ctx,
-                message,
-                format!("Please wait {remaining} more second(s) before your next request."),
-            )
-            .await;
-        }
-        let mut thread = match message.channel_id.to_channel(&ctx.http).await? {
-            Channel::Guild(thread) => thread,
-            _ => return Ok(()),
-        };
-        let override_model = model_override();
-        let lock_key = model_lock::forum_key(message.channel_id.get());
-        let locked = self.state.model_locks.get(&lock_key);
-        let model = if let Some(label) =
-            model_lock::preferred_label(locked.as_deref(), override_model.as_deref())
-        {
-            label.to_owned()
-        } else {
-            let selection = match forum.selected_model(&thread) {
-                Ok(selection) => selection,
-                Err(error) => {
-                    return reply(ctx, message, format!("I couldn't reply just now: {error}")).await
-                }
-            };
-            let model = selection.0.to_owned();
-            if let Some(default_tag) = selection.1 {
-                if thread.applied_tags.len() >= 5 {
-                    return reply(ctx, message, "I couldn't reply just now: This post has five tags. Remove one so I can add the model tag.").await;
-                }
-                let mut tags = thread.applied_tags.clone();
-                tags.push(default_tag);
-                if let Err(error) = thread
-                    .edit_thread(&ctx.http, EditThread::new().applied_tags(tags))
-                    .await
-                {
-                    eprintln!(
-                        "Could not apply default model tag to forum post {}: {error}",
-                        message.channel_id
-                    );
-                    return reply(
-                        ctx,
-                        message,
-                        "I couldn't reply just now: I could not apply the model tag to this post.",
-                    )
-                    .await;
-                }
-            }
-            model
-        };
-        let mut starter_view = ForumMessage::from(&starter);
-        let phase = forum_plan_phase(&starter_view.content, current.id == starter_view.id);
-        if let Some(topic) = phase.and_then(|_| plan_topic_text(&starter_view.content)) {
-            starter_view.content.clone_from(&topic);
-            if current.id == starter_view.id {
-                current.content = topic;
-            }
-        }
-        let history = forum::build_context(message.id.get(), &starter_view, &recent, bot_id);
-        let plan = forum::plan_attachment_fetches(&history, &current.attachments);
         let typing = message.channel_id.start_typing(&ctx.http);
-        let downloads = download_forum_attachments(&self.state.http, &plan).await;
-        let history_messages = forum::history_payloads(&history, &plan, &downloads);
+        let downloads = download_forum_attachments(&self.state.http, &ready.fetch_plan).await;
+        let history_messages =
+            forum::history_payloads(&ready.history, &ready.fetch_plan, &downloads);
         let prompt = forum::model_content(
-            &forum::user_transcript(&current.author_name, &current.content, &current.attachments),
-            &current.attachments,
-            &plan.skipped,
+            &forum::user_transcript(
+                &ready.current.author_name,
+                &ready.current.content,
+                &ready.current.attachments,
+            ),
+            &ready.current.attachments,
+            &ready.fetch_plan.skipped,
             &downloads,
         );
-        // Attachment bytes are not a memory request. Only the member's typed text can be one.
-        let action = if current.content.is_empty() {
-            MemoryAction::default()
-        } else {
-            match self
-                .state
-                .route_memory(&typed_for_memory, guild.get(), message.author.id.get())
-                .await
-            {
-                Ok(action) => action,
-                Err(error) => {
-                    eprintln!("Memory routing failed: {error}");
-                    MemoryAction {
-                        notes: vec![format!(
-                            "Memory tools were unavailable: {error}. No memory action was confirmed."
-                        )],
-                        skip_history: false,
-                    }
-                }
-            }
-        };
-        let channel_facts = resolve_channel_facts(ctx.http.as_ref(), &thread, guild.get()).await;
+        let action = self
+            .forum_memory_action(
+                &ready.typed_for_memory,
+                &ready.current.content,
+                ready.guild,
+                ready.user,
+            )
+            .await;
+        let channel_facts =
+            resolve_channel_facts(ctx.http.as_ref(), &ready.thread, ready.guild).await;
         let result = self
             .state
             .generate_chat_response(
                 &prompt,
                 ChatScope {
-                    guild: guild.get(),
-                    user: message.author.id.get(),
+                    guild: ready.guild,
+                    user: ready.user,
                     channel: message.channel_id.get(),
-                    phase,
+                    phase: ready.phase,
                 },
                 &action,
                 Some(&history_messages),
-                Some(&model),
+                Some(&ready.model),
                 &channel_facts,
             )
             .await;
@@ -2039,65 +2163,238 @@ impl Handler {
                 .await;
             }
         };
-        let (body, choices) = outgoing_reply(
-            &generated.text,
-            generated.ask.as_ref(),
-            !generated.files.is_empty(),
-        );
-        let visible = visible_reply(
-            &body,
-            &generated.label,
-            !generated.images.is_empty(),
-            !generated.files.is_empty(),
-        );
-        let asker = message.author.id.get();
-        for (index, chunk) in split_discord_message(&visible).into_iter().enumerate() {
-            if index == 0 {
-                reply_with_retry(
-                    ctx,
-                    message,
-                    chunk,
-                    &generated.images,
-                    &generated.files,
-                    choices
-                        .as_deref()
-                        .map(|options| choice_controls(asker, options)),
-                )
-                .await?;
-            } else {
-                reply(ctx, message, chunk).await?;
-            }
-        }
-        if let Err(error) = self.state.model_locks.remember(&lock_key, &generated.label) {
+        send_forum_answer(ctx, message, &generated).await?;
+        if let Err(error) = self
+            .state
+            .model_locks
+            .remember(&ready.lock_key, &generated.label)
+        {
             eprintln!("Could not save the model lock: {error}");
         }
-        if !forum.is_titled(message.channel_id).await {
-            let title = if starter_view.content.is_empty() {
-                forum::clean_title("", &forum::attachment_names(&starter_view))
-            } else if phase.is_some() {
-                self.state
-                    .generate_thread_title(&starter_view.content)
-                    .await
-            } else {
-                self.state.generate_thread_title(&starter.content).await
-            };
-            match message
+        self.title_untitled_forum(ctx, message, &ready).await;
+        Ok(())
+    }
+
+    async fn begin_forum_answer(
+        &self,
+        ctx: &Context,
+        message: &Message,
+        repeat: bool,
+    ) -> BotResult<Option<ForumReady>> {
+        let Some(mut opened) = self.open_forum_turn(ctx, message, repeat).await? else {
+            return Ok(None);
+        };
+        let Some(model) = self
+            .choose_forum_model(ctx, message, &mut opened.thread)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let starter_content = opened.starter.content.clone();
+        let mut starter_view = ForumMessage::from(&opened.starter);
+        let phase = rewrite_plan_topic(&mut starter_view, &mut opened.current);
+        let history = forum::build_context(
+            message.id.get(),
+            &starter_view,
+            &opened.recent,
+            opened.bot_id,
+        );
+        let fetch_plan = forum::plan_attachment_fetches(&history, &opened.current.attachments);
+        Ok(Some(ForumReady {
+            guild: opened.guild,
+            user: message.author.id.get(),
+            model,
+            phase,
+            history,
+            fetch_plan,
+            current: opened.current,
+            starter_content,
+            starter_view,
+            typed_for_memory: opened.typed_for_memory,
+            thread: opened.thread,
+            lock_key: model_lock::forum_key(message.channel_id.get()),
+        }))
+    }
+
+    async fn open_forum_turn(
+        &self,
+        ctx: &Context,
+        message: &Message,
+        repeat: bool,
+    ) -> BotResult<Option<OpenedForum>> {
+        let Some(guild) = message.guild_id else {
+            return Ok(None);
+        };
+        if self.state.forum.is_none() {
+            return Ok(None);
+        }
+        let current = ForumMessage::from(message);
+        let typed_for_memory = current.content.clone();
+        if current.content.is_empty() && current.attachments.is_empty() {
+            return Ok(None);
+        }
+        let starter = if message.id.get() == message.channel_id.get() {
+            message.clone()
+        } else {
+            message
                 .channel_id
-                .edit_thread(&ctx.http, EditThread::new().name(title))
+                .message(&ctx.http, MessageId::new(message.channel_id.get()))
+                .await?
+        };
+        if starter.author.bot {
+            return Ok(None);
+        }
+        let recent_messages = message
+            .channel_id
+            .messages(&ctx.http, GetMessages::new().limit(100))
+            .await?;
+        let recent = recent_messages
+            .iter()
+            .map(ForumMessage::from)
+            .collect::<Vec<_>>();
+        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
+        if !repeat && forum::has_answer_for(message.id.get(), &recent, bot_id) {
+            return Ok(None);
+        }
+        let member_key = format!("{}:{}", guild.get(), message.author.id.get());
+        let remaining = self.state.cooldown_remaining(&member_key).await;
+        if remaining > 0 {
+            reply(
+                ctx,
+                message,
+                format!("Please wait {remaining} more second(s) before your next request."),
+            )
+            .await?;
+            return Ok(None);
+        }
+        let thread = match message.channel_id.to_channel(&ctx.http).await? {
+            Channel::Guild(thread) => thread,
+            _ => return Ok(None),
+        };
+        Ok(Some(OpenedForum {
+            guild: guild.get(),
+            current,
+            typed_for_memory,
+            starter,
+            recent,
+            bot_id,
+            thread,
+        }))
+    }
+
+    async fn choose_forum_model(
+        &self,
+        ctx: &Context,
+        message: &Message,
+        thread: &mut GuildChannel,
+    ) -> BotResult<Option<String>> {
+        let Some(forum) = &self.state.forum else {
+            return Ok(None);
+        };
+        let override_model = model_override();
+        let lock_key = model_lock::forum_key(message.channel_id.get());
+        let locked = self.state.model_locks.get(&lock_key);
+        if let Some(label) =
+            model_lock::preferred_label(locked.as_deref(), override_model.as_deref())
+        {
+            return Ok(Some(label.to_owned()));
+        }
+        let selection = match forum.selected_model(thread) {
+            Ok(selection) => selection,
+            Err(error) => {
+                reply(ctx, message, format!("I couldn't reply just now: {error}")).await?;
+                return Ok(None);
+            }
+        };
+        let model = selection.0.to_owned();
+        if let Some(default_tag) = selection.1 {
+            if thread.applied_tags.len() >= 5 {
+                reply(ctx, message, "I couldn't reply just now: This post has five tags. Remove one so I can add the model tag.").await?;
+                return Ok(None);
+            }
+            let mut tags = thread.applied_tags.clone();
+            tags.push(default_tag);
+            if let Err(error) = thread
+                .edit_thread(&ctx.http, EditThread::new().applied_tags(tags))
                 .await
             {
-                Ok(_) => {
-                    if let Err(error) = forum.mark_titled(message.channel_id).await {
-                        eprintln!("Could not save forum title state: {error}");
-                    }
-                }
-                Err(error) => eprintln!(
-                    "Could not rename forum post {}: {error}",
+                eprintln!(
+                    "Could not apply default model tag to forum post {}: {error}",
                     message.channel_id
-                ),
+                );
+                reply(
+                    ctx,
+                    message,
+                    "I couldn't reply just now: I could not apply the model tag to this post.",
+                )
+                .await?;
+                return Ok(None);
             }
         }
-        Ok(())
+        Ok(Some(model))
+    }
+
+    async fn forum_memory_action(
+        &self,
+        typed: &str,
+        content: &str,
+        guild: u64,
+        user: u64,
+    ) -> MemoryAction {
+        if content.is_empty() {
+            return MemoryAction::default();
+        }
+        match self.state.route_memory(typed, guild, user).await {
+            Ok(action) => action,
+            Err(error) => {
+                eprintln!("Memory routing failed: {error}");
+                MemoryAction {
+                    notes: vec![format!(
+                        "Memory tools were unavailable: {error}. No memory action was confirmed."
+                    )],
+                    skip_history: false,
+                }
+            }
+        }
+    }
+
+    async fn title_untitled_forum(&self, ctx: &Context, message: &Message, ready: &ForumReady) {
+        let Some(forum) = &self.state.forum else {
+            return;
+        };
+        if forum.is_titled(message.channel_id).await {
+            return;
+        }
+        let title = self.forum_thread_title(ready).await;
+        match message
+            .channel_id
+            .edit_thread(&ctx.http, EditThread::new().name(title))
+            .await
+        {
+            Ok(_) => {
+                if let Err(error) = forum.mark_titled(message.channel_id).await {
+                    eprintln!("Could not save forum title state: {error}");
+                }
+            }
+            Err(error) => eprintln!(
+                "Could not rename forum post {}: {error}",
+                message.channel_id
+            ),
+        }
+    }
+
+    async fn forum_thread_title(&self, ready: &ForumReady) -> String {
+        if ready.starter_view.content.is_empty() {
+            forum::clean_title("", &forum::attachment_names(&ready.starter_view))
+        } else if ready.phase.is_some() {
+            self.state
+                .generate_thread_title(&ready.starter_view.content)
+                .await
+        } else {
+            self.state
+                .generate_thread_title(&ready.starter_content)
+                .await
+        }
     }
 
     async fn answer_prompt(
@@ -2136,52 +2433,19 @@ impl Handler {
         }
         let lock = self.state.lock_for(&member_key).await;
         let _member_guard = lock.lock().await;
-        let context = if include_reference_context {
-            let mut chain = collect_reference_chain(ctx, message).await;
-            if !chain.is_empty() {
-                chain.remove(0);
-            }
-            chain.reverse();
-            chain
-        } else {
-            Vec::new()
-        };
-        let mut phase = match plan_request {
-            PlanRequest::Opening => Some(PlanPhase::Opening),
-            PlanRequest::Off | PlanRequest::FollowReply => None,
-        };
-        if matches!(plan_request, PlanRequest::FollowReply) {
-            let earlier = context
-                .iter()
-                .filter(|item| !item.author.bot)
-                .map(|item| item.content.as_str())
-                .collect::<Vec<_>>();
-            if reply_continues_plan(&earlier) {
-                phase = Some(PlanPhase::Continue);
-            }
-        }
+        let context = prompt_reference_context(ctx, message, include_reference_context).await;
+        let earlier = context
+            .iter()
+            .filter(|item| !item.author.bot)
+            .map(|item| item.content.as_str())
+            .collect::<Vec<_>>();
+        let phase = prompt_plan_phase(plan_request, &earlier);
         let full_prompt = build_chat_prompt(user_prompt, &context, phase.is_some());
-        let memory_text = if phase == Some(PlanPhase::Opening) {
-            clean_discord_content(&message.content)
-        } else {
-            user_prompt.to_owned()
-        };
+        let memory_text = prompt_memory_text(phase, &message.content, user_prompt);
         let typing = message.channel_id.start_typing(&ctx.http);
-        let action = if remember {
-            match self
-                .state
-                .route_memory(&memory_text, guild.get(), message.author.id.get())
-                .await
-            {
-                Ok(action) => action,
-                Err(error) => {
-                    eprintln!("Memory routing failed: {error}");
-                    MemoryAction { notes: vec![format!("Memory tools were unavailable: {error}. No memory action was confirmed.")], skip_history:false }
-                }
-            }
-        } else {
-            MemoryAction::default()
-        };
+        let action = self
+            .prompt_memory_action(remember, &memory_text, guild.get(), message.author.id.get())
+            .await;
         let prompt_value = Value::String(full_prompt.clone());
         let channel_facts =
             load_channel_facts(ctx.http.as_ref(), message.channel_id, guild.get()).await;
@@ -2241,44 +2505,64 @@ impl Handler {
             !generated.images.is_empty(),
             !generated.files.is_empty(),
         );
-        let asker = message.author.id.get();
-        for (index, chunk) in split_discord_message(&visible).into_iter().enumerate() {
-            if index == 0 {
-                reply_with_retry(
-                    ctx,
-                    message,
-                    chunk,
-                    &generated.images,
-                    &generated.files,
-                    choices
-                        .as_deref()
-                        .map(|options| choice_controls(asker, options)),
-                )
-                .await?;
-            } else {
-                send_plain(ctx, message, chunk).await?;
-            }
-        }
+        send_prompt_chunks(ctx, message, &visible, &generated, choices.as_deref()).await?;
         if let Err(error) = self.state.model_locks.remember(&lock_key, &generated.label) {
             eprintln!("Could not save the model lock: {error}");
         }
-        if !action.skip_history {
-            if let Err(error) = self
-                .state
-                .memory_mcp
-                .call(
-                    "conversation_append",
-                    json!({"prompt":full_prompt,"response":body}),
-                    guild.get(),
-                    message.author.id.get(),
-                    Some(message.channel_id.get()),
-                )
-                .await
-            {
-                eprintln!("Could not persist a conversation turn through MCP: {error}");
+        self.persist_prompt_turn(&action, &full_prompt, &body, guild.get(), message)
+            .await;
+        Ok(())
+    }
+
+    async fn prompt_memory_action(
+        &self,
+        remember: bool,
+        memory_text: &str,
+        guild: u64,
+        user: u64,
+    ) -> MemoryAction {
+        if !remember {
+            return MemoryAction::default();
+        }
+        match self.state.route_memory(memory_text, guild, user).await {
+            Ok(action) => action,
+            Err(error) => {
+                eprintln!("Memory routing failed: {error}");
+                MemoryAction {
+                    notes: vec![format!(
+                        "Memory tools were unavailable: {error}. No memory action was confirmed."
+                    )],
+                    skip_history: false,
+                }
             }
         }
-        Ok(())
+    }
+
+    async fn persist_prompt_turn(
+        &self,
+        action: &MemoryAction,
+        full_prompt: &str,
+        body: &str,
+        guild: u64,
+        message: &Message,
+    ) {
+        if action.skip_history {
+            return;
+        }
+        if let Err(error) = self
+            .state
+            .memory_mcp
+            .call(
+                "conversation_append",
+                json!({"prompt":full_prompt,"response":body}),
+                guild,
+                message.author.id.get(),
+                Some(message.channel_id.get()),
+            )
+            .await
+        {
+            eprintln!("Could not persist a conversation turn through MCP: {error}");
+        }
     }
 
     async fn is_reply_to_bot(&self, ctx: &Context, message: &Message) -> bool {
@@ -2481,6 +2765,29 @@ impl Handler {
         self.dispatch_message(ctx, message, false).await
     }
 
+    async fn answer_mention(&self, ctx: &Context, message: &Message) -> BotResult<bool> {
+        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
+        if bot_id == 0 || !message.mentions.iter().any(|user| user.id.get() == bot_id) {
+            return Ok(false);
+        }
+        let cleaned = clean_discord_content(&message.content);
+        if let Some(topic) = split_plan_request(&cleaned) {
+            self.answer_prompt(
+                ctx,
+                message,
+                plan_topic(topic),
+                true,
+                true,
+                PlanRequest::Opening,
+            )
+            .await?;
+        } else {
+            self.answer_prompt(ctx, message, &cleaned, true, true, PlanRequest::Off)
+                .await?;
+        }
+        Ok(true)
+    }
+
     async fn dispatch_message(
         &self,
         ctx: &Context,
@@ -2509,24 +2816,8 @@ impl Handler {
         {
             return self.handle_command(ctx, message, remainder.trim()).await;
         }
-        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
-        if bot_id != 0 && message.mentions.iter().any(|user| user.id.get() == bot_id) {
-            let cleaned = clean_discord_content(&message.content);
-            if let Some(topic) = split_plan_request(&cleaned) {
-                return self
-                    .answer_prompt(
-                        ctx,
-                        message,
-                        plan_topic(topic),
-                        true,
-                        true,
-                        PlanRequest::Opening,
-                    )
-                    .await;
-            }
-            return self
-                .answer_prompt(ctx, message, &cleaned, true, true, PlanRequest::Off)
-                .await;
+        if self.answer_mention(ctx, message).await? {
+            return Ok(());
         }
         if self.is_reply_to_bot(ctx, message).await {
             let prompt = clean_discord_content(&message.content);
@@ -2535,11 +2826,7 @@ impl Handler {
                 .answer_prompt(
                     ctx,
                     message,
-                    if remember {
-                        &prompt
-                    } else {
-                        "Continue from the message I replied to."
-                    },
+                    reply_continuation(&prompt),
                     true,
                     remember,
                     PlanRequest::FollowReply,
@@ -4003,6 +4290,117 @@ mod tests {
         assert_eq!(
             visible_reply("Saved it.", "openai/gpt-4o-mini", false, true),
             "Saved it.\n\nopenai/gpt-4o-mini"
+        );
+    }
+
+    #[test]
+    fn moved_chat_branches_keep_their_results() {
+        assert_eq!(
+            reply_continuation(""),
+            "Continue from the message I replied to."
+        );
+        assert_eq!(reply_continuation("keep going"), "keep going");
+        assert_eq!(
+            prompt_memory_text(Some(PlanPhase::Opening), "<@1> /plan trip", "ignored"),
+            "/plan trip"
+        );
+        assert_eq!(
+            prompt_memory_text(Some(PlanPhase::Continue), "raw", "the reply"),
+            "the reply"
+        );
+        assert_eq!(
+            prompt_plan_phase(PlanRequest::Opening, &[]),
+            Some(PlanPhase::Opening)
+        );
+        assert_eq!(prompt_plan_phase(PlanRequest::Off, &["/plan x"]), None);
+        assert_eq!(
+            prompt_plan_phase(PlanRequest::FollowReply, &["/plan learn Rust"]),
+            Some(PlanPhase::Continue)
+        );
+        assert_eq!(
+            prompt_plan_phase(PlanRequest::FollowReply, &["just chatting"]),
+            None
+        );
+
+        let mut starter = ForumMessage {
+            id: 7,
+            author_id: 1,
+            author_name: "Ada".into(),
+            is_bot: false,
+            reference_id: None,
+            content: "/plan learn Rust".into(),
+            attachments: Vec::new(),
+        };
+        let mut current = starter.clone();
+        assert_eq!(
+            rewrite_plan_topic(&mut starter, &mut current),
+            Some(PlanPhase::Opening)
+        );
+        assert_eq!(starter.content, "learn Rust");
+        assert_eq!(current.content, "learn Rust");
+        current.id = 8;
+        starter.content = "/plan ship it".into();
+        assert_eq!(
+            rewrite_plan_topic(&mut starter, &mut current),
+            Some(PlanPhase::Continue)
+        );
+        assert_eq!(current.content, "learn Rust");
+        assert_eq!(starter.content, "ship it");
+
+        let payload = json!({"choices":[{"message":{"content":"Bring a coat."}}]});
+        let credited = text_with_weather_credit(&payload, true).unwrap();
+        assert!(credited.starts_with("Bring a coat."));
+        assert!(credited.contains("https://open-meteo.com/"));
+        let already = text_with_weather_credit(
+            &json!({"choices":[{"message":{"content":"Open-Meteo says sun."}}]}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(already, "Open-Meteo says sun.");
+        assert!(!usable_completion(&json!({"choices":[{"message":{"content":"  "}}]})).unwrap());
+        assert!(usable_completion(&json!({"choices":[{"message":{"content":"hi"}}]})).unwrap());
+        assert!(usable_completion(
+            &json!({"choices":[{"message":{"tool_calls":[{"id":"call-1"}]}}]})
+        )
+        .unwrap());
+        assert!(usable_completion(&json!({"choices":[]})).is_err());
+
+        let mut exported = export::build(&json!({
+            "filename": "notes.md",
+            "parts": [{"kind": "markdown", "body": "hello"}]
+        }))
+        .unwrap();
+        let mut round = ChatToolRound::default();
+        collect_tool_payload("export_file", &mut exported, &mut round);
+        assert_eq!(round.files.len(), 1);
+        assert_eq!(round.files[0].0, "notes.md");
+        assert_eq!(round.files[0].1, b"hello");
+        assert_eq!(exported["file_attached"], true);
+        round.files = (0..10)
+            .map(|index| (format!("file-{index}.md"), vec![1]))
+            .collect();
+        let mut extra = export::build(&json!({
+            "filename": "extra.md",
+            "parts": [{"kind": "markdown", "body": "x"}]
+        }))
+        .unwrap();
+        collect_tool_payload("plan", &mut extra, &mut round);
+        assert_eq!(
+            extra["error"],
+            "Only 10 files can be attached to one reply."
+        );
+        assert_eq!(round.files.len(), 10);
+        let mut ask = json!({
+            "choices_attached": true,
+            "question": "Which first?",
+            "options": ["The small tool", "The docs"]
+        });
+        collect_tool_payload("plan_ask", &mut ask, &mut round);
+        let attached = round.ask.expect("plan ask");
+        assert_eq!(attached.question, "Which first?");
+        assert_eq!(
+            attached.options,
+            ["The small tool".to_owned(), "The docs".to_owned()]
         );
     }
 

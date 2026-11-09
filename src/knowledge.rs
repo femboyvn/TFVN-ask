@@ -62,50 +62,8 @@ fn parse_dictionary(payload: &Value, source_url: &str) -> Result<Value, String> 
         .get("word")
         .and_then(Value::as_str)
         .ok_or("Dictionary service returned no word")?;
-    let phonetic = entry.get("phonetic").and_then(Value::as_str).or_else(|| {
-        entry
-            .get("phonetics")
-            .and_then(Value::as_array)
-            .and_then(|items| {
-                items
-                    .iter()
-                    .find_map(|item| item.get("text").and_then(Value::as_str))
-            })
-    });
-    let mut definitions = Vec::new();
-    if let Some(meanings) = entry.get("meanings").and_then(Value::as_array) {
-        for meaning in meanings {
-            let part_of_speech = meaning
-                .get("partOfSpeech")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if let Some(items) = meaning.get("definitions").and_then(Value::as_array) {
-                for item in items {
-                    let Some(definition) = item.get("definition").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if definition.trim().is_empty() {
-                        continue;
-                    }
-                    let example = item
-                        .get("example")
-                        .and_then(Value::as_str)
-                        .map(|text| clip(text, 180));
-                    definitions.push(json!({
-                        "part_of_speech":part_of_speech,
-                        "definition":clip(definition, 350),
-                        "example":example
-                    }));
-                    if definitions.len() == 5 {
-                        break;
-                    }
-                }
-            }
-            if definitions.len() == 5 {
-                break;
-            }
-        }
-    }
+    let phonetic = dictionary_phonetic(entry);
+    let definitions = dictionary_definitions(entry);
     if definitions.is_empty() {
         return Err("Dictionary service returned no definitions".into());
     }
@@ -116,6 +74,67 @@ fn parse_dictionary(payload: &Value, source_url: &str) -> Result<Value, String> 
         "source":"Free Dictionary API",
         "source_url":source_url
     }))
+}
+
+fn dictionary_phonetic(entry: &Value) -> Option<&str> {
+    entry.get("phonetic").and_then(Value::as_str).or_else(|| {
+        entry
+            .get("phonetics")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find_map(|item| item.get("text").and_then(Value::as_str))
+            })
+    })
+}
+
+fn dictionary_definitions(entry: &Value) -> Vec<Value> {
+    let mut definitions = Vec::new();
+    let Some(meanings) = entry.get("meanings").and_then(Value::as_array) else {
+        return definitions;
+    };
+    for meaning in meanings {
+        push_meaning_definitions(meaning, &mut definitions);
+        if definitions.len() == 5 {
+            break;
+        }
+    }
+    definitions
+}
+
+fn push_meaning_definitions(meaning: &Value, definitions: &mut Vec<Value>) {
+    let part_of_speech = meaning
+        .get("partOfSpeech")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(items) = meaning.get("definitions").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        if !push_definition(item, part_of_speech, definitions) {
+            break;
+        }
+    }
+}
+
+fn push_definition(item: &Value, part_of_speech: &str, definitions: &mut Vec<Value>) -> bool {
+    let Some(definition) = item.get("definition").and_then(Value::as_str) else {
+        return true;
+    };
+    if definition.trim().is_empty() {
+        return true;
+    }
+    let example = item
+        .get("example")
+        .and_then(Value::as_str)
+        .map(|text| clip(text, 180));
+    definitions.push(json!({
+        "part_of_speech":part_of_speech,
+        "definition":clip(definition, 350),
+        "example":example
+    }));
+    definitions.len() < 5
 }
 
 pub async fn search_encyclopedia(client: &Client, query: &str) -> Result<Value, String> {
@@ -233,6 +252,40 @@ mod tests {
             .unwrap()
             .starts_with("https://"));
         assert!(parse_dictionary(&json!([]), "url").is_err());
+        let mut definitions = vec![
+            json!({"definition": "  "}),
+            json!({"example": "missing the definition"}),
+        ];
+        for index in 0..6 {
+            definitions.push(json!({
+                "definition": format!("Meaning {index}"),
+                "example": "x".repeat(200)
+            }));
+        }
+        let capped = parse_dictionary(
+            &json!([{
+                "word": "set",
+                "phonetics": [{"audio": "a"}, {"text": "sɛt"}],
+                "meanings": [
+                    {"partOfSpeech": "verb", "definitions": definitions},
+                    {"partOfSpeech": "noun", "definitions": [{"definition": "should not appear"}]}
+                ]
+            }]),
+            "https://example.test/set",
+        )
+        .unwrap();
+        assert_eq!(capped["phonetic"], "sɛt");
+        assert_eq!(capped["definitions"].as_array().unwrap().len(), 5);
+        assert_eq!(capped["definitions"][0]["definition"], "Meaning 0");
+        assert_eq!(capped["definitions"][4]["part_of_speech"], "verb");
+        assert!(
+            capped["definitions"][0]["example"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 180
+        );
     }
 
     #[test]

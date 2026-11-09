@@ -310,5 +310,24 @@ mod tests {
         let client = Client::new();
         assert!(define_word(&client, "word/../../bad").await.is_err());
         assert!(search_encyclopedia(&client, " ").await.is_err());
+        assert!(search_encyclopedia(&client, &"a".repeat(121))
+            .await
+            .is_err());
+        assert!(search_encyclopedia(&client, "ab\u{1}cd").await.is_err());
+    }
+
+    #[test]
+    fn parsers_reject_empty_dictionary_and_encyclopedia_payloads() {
+        assert!(parse_dictionary(&json!([{"word":"cat"}]), "https://example.test/cat").is_err());
+        assert!(dictionary_definitions(&json!({})).is_empty());
+        let mut definitions = Vec::new();
+        push_meaning_definitions(&json!({"partOfSpeech":"noun"}), &mut definitions);
+        assert!(definitions.is_empty());
+        assert!(parse_encyclopedia(&json!({"error":{"info":"bad"}}), "cats").is_err());
+        assert!(parse_encyclopedia(
+            &json!({"query":{"pages":[{"title":"Cats","pageid":1,"extract":"  "}]}}),
+            "cats"
+        )
+        .is_err());
     }
 }

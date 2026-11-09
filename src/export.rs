@@ -730,4 +730,75 @@ mod tests {
         assert!(!can_attach_export(6, 4));
         assert!(!can_attach_export(10, 0));
     }
+
+    #[test]
+    fn rejects_bad_parts_names_and_oversized_files() {
+        assert_eq!(detach_file(&mut json!(1)).unwrap(), None);
+        assert_eq!(
+            build(&json!({"filename":"notes.md","parts":[]})).unwrap_err(),
+            "Export parts must be a list of 1 through 8 items"
+        );
+        let many = (0..9)
+            .map(|_| json!({"kind":"text","body":"x"}))
+            .collect::<Vec<_>>();
+        assert!(build(&json!({"filename":"notes.md","parts":many})).is_err());
+        assert!(
+            build(&json!({"filename":"notes.md","parts":[{"kind":"sheet","body":"x"}]})).is_err()
+        );
+        assert!(build(&json!({"filename":"notes.md","parts":[{"kind":"text","body":1}]})).is_err());
+        assert!(build(&json!({"filename":"notes.md","parts":[{"kind":"text"}]})).is_err());
+        assert!(
+            build(&json!({"filename":"notes.md","parts":[{"kind":"text","body":"  "}]})).is_err()
+        );
+        assert!(build(
+            &json!({"filename":"notes.md","parts":[{"kind":"text","title":"","body":"x"}]})
+        )
+        .is_err());
+        assert!(build(
+            &json!({"filename":"notes.md","parts":[{"kind":"text","title":"bad\u{1}","body":"x"}]})
+        )
+        .is_err());
+        assert!(
+            build(&json!({"filename":"notes.md","parts":[{"kind":"code","body":"x"}]})).is_err()
+        );
+        assert!(build(&json!({"filename":"notes.md","parts":[{"kind":"code","language":"bad lang","body":"x"}]})).is_err());
+        assert!(build(
+            &json!({"filename":"notes.md","parts":[{"kind":"code","language":"","body":"x"}]})
+        )
+        .is_err());
+        assert!(build(
+            &json!({"filename":"notes.md","parts":[{"kind":"text","language":1,"body":"x"}]})
+        )
+        .is_err());
+        assert!(build(&json!({"filename":"","parts":[{"kind":"text","body":"x"}]})).is_err());
+        assert!(
+            build(&json!({"filename":"bad/name.md","parts":[{"kind":"text","body":"x"}]})).is_err()
+        );
+        assert!(build(&json!({"filename":"a*b.md","parts":[{"kind":"text","body":"x"}]})).is_err());
+        assert!(build(&json!({"filename":"...","parts":[{"kind":"text","body":"x"}]})).is_err());
+        let bundled = build(&json!({
+            "filename": "notes.",
+            "parts": [
+                {"kind": "markdown", "title": "Intro", "body": "hello"},
+                {"kind": "code", "language": "rust", "body": "let fence = \"```\";"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(bundled["filename"], "notes.md");
+        let huge = "a".repeat(8 * 1024 * 1024 + 1);
+        assert!(
+            build(&json!({"filename":"big.md","parts":[{"kind":"text","body":huge}]}))
+                .unwrap_err()
+                .contains("8 MiB")
+        );
+        let encoded = base64_encode(&vec![b'a'; 8 * 1024 * 1024 + 1]);
+        assert!(
+            detach_file(&mut json!({"file_base64": encoded, "filename": "big.md"}))
+                .unwrap_err()
+                .contains("8 MiB")
+        );
+        assert_eq!(base64_value(b'+'), Some(62));
+        assert_eq!(base64_value(b'/'), Some(63));
+        assert_eq!(base64_value(b'?'), None);
+    }
 }

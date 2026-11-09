@@ -491,4 +491,83 @@ mod tests {
         assert!(!store.is_enabled("1:2"));
         let _ = fs::remove_file(file);
     }
+
+    #[test]
+    fn broken_files_and_preference_removals_stay_local() {
+        let missing = path("missing-read.json");
+        let _ = fs::remove_file(&missing);
+        assert!(read_json(&missing).is_none());
+        let directory = path("read-directory");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        assert!(read_json(&directory).is_none());
+        let _ = fs::remove_dir_all(&directory);
+        let broken = path("broken.json");
+        fs::write(&broken, b"{").unwrap();
+        assert!(read_json(&broken).is_none());
+        let _ = fs::remove_file(&broken);
+
+        let history = path("trim-history.json");
+        let _ = fs::remove_file(&history);
+        let mut store = ConversationStore::load(history.clone());
+        for index in 0..6 {
+            store
+                .append_turn("1:2:3", &format!("user {index}"), &format!("bot {index}"))
+                .unwrap();
+        }
+        let kept = store.get("1:2:3");
+        assert_eq!(kept.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(kept[0].content, "user 1");
+        store.reset("1:2:3").unwrap();
+        assert!(store.get("1:2:3").is_empty());
+        store.reset_member("no-colon").unwrap();
+        let _ = fs::remove_file(&history);
+
+        let memories = path("preference-edges.json");
+        let _ = fs::remove_file(&memories);
+        let mut memory = MemoryStore::load(memories.clone());
+        memory
+            .apply(
+                "1:2",
+                &parse_memory_changes(
+                    r#"{"changes":[
+                        {"field":"pronouns","action":"set","value":"they/them"},
+                        {"field":"reply_style","action":"set","value":"short"},
+                        {"field":"interest","action":"add","value":"crochet"},
+                        {"field":"nickname","action":"remove"},
+                        {"field":"nope","action":"set","value":"x"}
+                    ]}"#,
+                ),
+            )
+            .unwrap();
+        let saved = memory.preferences("1:2");
+        assert_eq!(saved.pronouns.as_deref(), Some("they/them"));
+        assert_eq!(saved.reply_style.as_deref(), Some("short"));
+        assert!(saved.nickname.is_none());
+        memory
+            .apply(
+                "1:2",
+                &parse_memory_changes(
+                    r#"{"changes":[
+                        {"field":"pronouns","action":"remove"},
+                        {"field":"reply_style","action":"remove"},
+                        {"field":"interest","action":"remove","value":"Crochet"}
+                    ]}"#,
+                ),
+            )
+            .unwrap();
+        let saved = memory.preferences("1:2");
+        assert!(saved.pronouns.is_none());
+        assert!(saved.reply_style.is_none());
+        assert!(saved.interests.is_empty());
+        memory.forget("1:2").unwrap();
+        assert!(memory.is_enabled("1:2"));
+        memory.set_enabled("1:2", false).unwrap();
+        memory.forget("1:2").unwrap();
+        assert!(!memory.is_enabled("1:2"));
+        assert!(parse_memory_changes("not-json").is_empty());
+        assert!(parse_memory_changes("{}").is_empty());
+        assert!(validate_memory_value("secret", &Value::String("ok".into())).is_none());
+        let _ = fs::remove_file(memories);
+    }
 }

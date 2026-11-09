@@ -1228,4 +1228,134 @@ mod tests {
         assert_eq!(value["topic"], Value::Null);
         assert_eq!(value["source"], "discord");
     }
+
+    #[tokio::test]
+    async fn skill_calls_reject_bad_arguments_before_the_network() {
+        let client = Client::new();
+        assert_eq!(
+            call(&client, "unknown", &json!({})).await.unwrap_err(),
+            "Unknown skill tool"
+        );
+        assert!(call(&client, "weather", &json!("no")).await.is_err());
+        assert!(call(&client, "weather", &json!({"city":"Paris","extra":1}))
+            .await
+            .is_err());
+        assert!(call(&client, "weather", &json!({"day":"today"}))
+            .await
+            .is_err());
+        assert!(call(&client, "weather", &json!({"city":"Paris","day":1}))
+            .await
+            .is_err());
+        assert!(call(
+            &client,
+            "weather",
+            &json!({"city":"Paris","hour":24,"day":"today"})
+        )
+        .await
+        .is_err());
+        assert!(call(&client, "weather", &json!({"city":"Paris","hour":9}))
+            .await
+            .is_err());
+        assert!(call(&client, "weather", &json!({"city":"a"}))
+            .await
+            .is_err());
+        assert!(call(&client, "weather", &json!({"city":"Paris,"}))
+            .await
+            .is_err());
+        assert!(call(&client, "quote", &json!({"kind":1})).await.is_err());
+        assert!(call(&client, "quote", &json!({"kind":"topic"}))
+            .await
+            .is_err());
+        assert!(call(&client, "quote", &json!({"topic":"cats"}))
+            .await
+            .is_err());
+        assert!(
+            call(&client, "calculate", &json!({"expression":"1+1","extra":1}))
+                .await
+                .is_err()
+        );
+        assert!(call(&client, "roll_dice", &json!({"count":0}))
+            .await
+            .is_err());
+        assert!(
+            call(&client, "define_word", &json!({"word":"cat","extra":1}))
+                .await
+                .is_err()
+        );
+        assert!(call(
+            &client,
+            "search_encyclopedia",
+            &json!({"query":"cats","extra":1})
+        )
+        .await
+        .is_err());
+        assert!(call(
+            &client,
+            "export_file",
+            &json!({"filename":"a.md","extra":1})
+        )
+        .await
+        .is_err());
+        assert!(call(&client, "plan", &json!({"filename":"a.md","extra":1}))
+            .await
+            .is_err());
+        assert!(
+            call(&client, "plan_ask", &json!({"question":"Q","extra":1}))
+                .await
+                .is_err()
+        );
+        assert!(call(
+            &client,
+            "channel_context",
+            &json!({"name":"late","kind":"text","topic":1,"age_restricted":false,"guild_id":1,"channel_id":2})
+        )
+        .await
+        .is_err());
+        let rolled = call(&client, "roll_dice", &json!({})).await.unwrap();
+        assert_eq!(rolled["count"], 1);
+        assert_eq!(rolled["sides"], 6);
+        assert_eq!(rolled["modifier"], 0);
+    }
+
+    #[test]
+    fn weather_words_cover_each_forecast_and_clothing_case() {
+        for code in [0, 1, 2, 3, 45, 48, 51, 56, 61, 66, 71, 80, 85, 95, 100] {
+            assert!(!weather_description(code).is_empty());
+        }
+        assert!(clothing_notes_today(31.0, 0, 0.0, 0.0, 0.0)
+            .iter()
+            .any(|note| note.contains("breathable") || note.contains("sun")));
+        assert!(clothing_notes_today(23.0, 2, 0.0, 0.0, 0.0)
+            .iter()
+            .any(|note| note.contains("Light")));
+        assert!(clothing_notes_today(14.0, 61, 1.0, 10.0, 35.0)
+            .iter()
+            .any(|note| note.contains("umbrella") || note.contains("jacket")));
+        assert!(clothing_notes_today(5.0, 3, 0.0, 0.0, 0.0)
+            .iter()
+            .any(|note| note.contains("coat")));
+        assert!(planning_note(96, None, None).unwrap().contains("Thunder"));
+        assert!(planning_note(66, None, None).unwrap().contains("Freezing"));
+        assert!(planning_note(73, None, None).unwrap().contains("Snow"));
+        assert!(planning_note(2, None, Some(50.0)).unwrap().contains("wind"));
+        assert!(planning_note(2, Some(80.0), Some(10.0))
+            .unwrap()
+            .contains("70"));
+        assert!(planning_note(51, Some(10.0), None)
+            .unwrap()
+            .contains("Rain"));
+        assert!(planning_note(2, Some(55.0), None).unwrap().contains("Rain"));
+        assert!(planning_note(45, None, None).unwrap().contains("Fog"));
+        assert!(planning_note(1, Some(10.0), Some(5.0)).is_none());
+        assert!(target_day_index(&[json!("2026-11-10")], "yesterday").is_err());
+        assert!(
+            select_place(&[json!({"name":"Paris","country":"France"})], Some("Spain")).is_none()
+        );
+        assert!(parse_quote(
+            &json!({"quote":"Hello.","author":"Ada"}),
+            "daily",
+            "https://example.test/quote"
+        )
+        .is_err());
+    }
 }

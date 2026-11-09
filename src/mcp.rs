@@ -7,8 +7,8 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -257,13 +257,31 @@ async fn handle_rpc(
 }
 
 pub async fn serve(conversation_path: PathBuf, memory_path: PathBuf) -> io::Result<()> {
+    serve_io(
+        conversation_path,
+        memory_path,
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+async fn serve_io<R, W>(
+    conversation_path: PathBuf,
+    memory_path: PathBuf,
+    stdin: BufReader<R>,
+    mut stdout: W,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut server = MemoryServer::new(conversation_path, memory_path);
     let skill_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(io::Error::other)?;
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
+    let mut stdin = stdin.lines();
     let mut initialized = false;
     while let Some(line) = stdin.next_line().await? {
         let response = match serde_json::from_str::<Value>(&line) {
@@ -288,10 +306,13 @@ pub async fn serve(conversation_path: PathBuf, memory_path: PathBuf) -> io::Resu
     Ok(())
 }
 
+type McpWrite = Box<dyn AsyncWrite + Unpin + Send>;
+type McpRead = Box<dyn AsyncRead + Unpin + Send>;
+
 struct Transport {
-    _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    _child: Option<Child>,
+    stdin: McpWrite,
+    stdout: BufReader<McpRead>,
     next_id: u64,
 }
 
@@ -445,12 +466,42 @@ impl MemoryMcp {
             .map_err(|e| e.to_string())?;
         let stdin = child.stdin.take().ok_or("Missing memory MCP stdin")?;
         let stdout = child.stdout.take().ok_or("Missing memory MCP stdout")?;
-        let mut transport = Transport {
-            _child: child,
-            stdin,
-            stdout: BufReader::new(stdout),
+        let transport = Transport {
+            _child: Some(child),
+            stdin: Box::new(stdin),
+            stdout: BufReader::new(Box::new(stdout)),
             next_id: 0,
         };
+        Self::from_transport(transport).await
+    }
+
+    #[cfg(test)]
+    pub async fn connect_for_test(
+        conversation_path: PathBuf,
+        memory_path: PathBuf,
+    ) -> Result<Self, String> {
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        tokio::spawn(async move {
+            let _ = serve_io(
+                conversation_path,
+                memory_path,
+                BufReader::new(server_read),
+                server_write,
+            )
+            .await;
+        });
+        let (client_read, client_write) = tokio::io::split(client);
+        let transport = Transport {
+            _child: None,
+            stdin: Box::new(client_write),
+            stdout: BufReader::new(Box::new(client_read)),
+            next_id: 0,
+        };
+        Self::from_transport(transport).await
+    }
+
+    async fn from_transport(mut transport: Transport) -> Result<Self, String> {
         let initialized = transport
             .request(
                 "initialize",
@@ -893,6 +944,268 @@ mod tests {
         assert_eq!(context["preferences"], json!({}));
         assert_eq!(context["history"], json!([]));
 
+        let _ = std::fs::remove_file(conversation_path);
+        let _ = std::fs::remove_file(memory_path);
+    }
+
+    fn temp_pair(label: &str) -> (PathBuf, PathBuf) {
+        let id = std::process::id();
+        let conversation_path =
+            std::env::temp_dir().join(format!("knowsphere-mcp-{id}-{label}-history.json"));
+        let memory_path =
+            std::env::temp_dir().join(format!("knowsphere-mcp-{id}-{label}-memory.json"));
+        let _ = std::fs::remove_file(&conversation_path);
+        let _ = std::fs::remove_file(&memory_path);
+        (conversation_path, memory_path)
+    }
+
+    #[test]
+    fn memory_server_rejects_bad_calls_and_resets_one_channel() {
+        let (conversation_path, memory_path) = temp_pair("calls");
+        let mut server = MemoryServer::new(conversation_path.clone(), memory_path.clone());
+        let member = json!({"guild_id":4,"user_id":5,"channel_id":6});
+        assert!(server
+            .call("nope", &member)
+            .unwrap_err()
+            .contains("Unknown"));
+        assert!(server
+            .call(
+                "memory_update",
+                &json!({"guild_id":4,"user_id":5,"changes":[]})
+            )
+            .unwrap_err()
+            .contains("No valid"));
+        server
+            .call(
+                "conversation_append",
+                &json!({"guild_id":4,"user_id":5,"channel_id":6,"prompt":"a","response":"b"}),
+            )
+            .unwrap();
+        assert_eq!(
+            server.call("conversation_reset", &member).unwrap()["cleared"],
+            true
+        );
+        assert!(server.call("memory_context", &member).unwrap()["history"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        server.call("memory_off", &member).unwrap();
+        assert_eq!(
+            server
+                .call(
+                    "memory_update",
+                    &json!({"guild_id":4,"user_id":5,"changes":[{"field":"nickname","action":"set","value":"Momo"}]}),
+                )
+                .unwrap()["saved"],
+            false
+        );
+        server.call("memory_on", &member).unwrap();
+        assert_eq!(
+            server.call("memory_forget", &member).unwrap()["forgotten"],
+            true
+        );
+        let _ = std::fs::remove_file(conversation_path);
+        let _ = std::fs::remove_file(memory_path);
+    }
+
+    #[tokio::test]
+    async fn rpc_reports_parse_errors_and_uninitialized_calls() {
+        let (conversation_path, memory_path) = temp_pair("rpc");
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        tokio::spawn(async move {
+            let _ = serve_io(
+                conversation_path,
+                memory_path,
+                BufReader::new(server_read),
+                server_write,
+            )
+            .await;
+        });
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut client_read = BufReader::new(client_read);
+        client_write.write_all(b"not-json\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        let mut line = String::new();
+        client_read.read_line(&mut line).await.unwrap();
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["error"]["code"], -32700);
+        client_write
+            .write_all(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        client_write.write_all(b"\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        line.clear();
+        client_read.read_line(&mut line).await.unwrap();
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["error"]["code"], -32601);
+        assert_eq!(rpc_error(json!(3), -1, "nope")["error"]["message"], "nope");
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!(
+            "knowsphere-mcp-{}-rpc-history.json",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!(
+            "knowsphere-mcp-{}-rpc-memory.json",
+            std::process::id()
+        )));
+    }
+
+    #[tokio::test]
+    async fn in_process_client_saves_and_rejects_a_bad_protocol() {
+        let (conversation_path, memory_path) = temp_pair("client");
+        let client = MemoryMcp::connect_for_test(conversation_path.clone(), memory_path.clone())
+            .await
+            .unwrap();
+        assert!(!client.model_tools().is_empty());
+        assert!(client
+            .chat_tools()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "calculate"));
+        let saved = client
+            .call(
+                "memory_update",
+                json!({"changes":[{"field":"pronouns","action":"set","value":"they/them"}]}),
+                8,
+                9,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["saved"], true);
+        assert!(client
+            .call("memory_status", json!("nope"), 8, 9, None)
+            .await
+            .is_err());
+        let calculated = client
+            .call_chat_tool("calculate", json!({"expression":"2+2"}))
+            .await
+            .unwrap();
+        assert_eq!(calculated["result"], 4.0);
+        assert!(client
+            .call_chat_tool("not-a-tool", json!({}))
+            .await
+            .unwrap_err()
+            .contains("Unknown"));
+        assert!(client
+            .call_chat_tool("calculate", json!("nope"))
+            .await
+            .is_err());
+        assert!(client
+            .call_chat_tool("define_word", json!({"word":"bad/word"}))
+            .await
+            .unwrap_err()
+            .contains("English word"));
+        drop(client);
+
+        let (local, remote) = tokio::io::duplex(4096);
+        let (remote_read, mut remote_write) = tokio::io::split(remote);
+        tokio::spawn(async move {
+            let mut incoming = BufReader::new(remote_read);
+            let mut line = String::new();
+            incoming.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let response =
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":"nope"}});
+            remote_write
+                .write_all(response.to_string().as_bytes())
+                .await
+                .unwrap();
+            remote_write.write_all(b"\n").await.unwrap();
+            remote_write.flush().await.unwrap();
+        });
+        let (client_read, client_write) = tokio::io::split(local);
+        let transport = Transport {
+            _child: None,
+            stdin: Box::new(client_write),
+            stdout: BufReader::new(Box::new(client_read)),
+            next_id: 0,
+        };
+        let error = match MemoryMcp::from_transport(transport).await {
+            Err(error) => error,
+            Ok(_) => panic!("expected a protocol error"),
+        };
+        assert!(error.contains("protocol version"));
+
+        let (local, remote) = tokio::io::duplex(4096);
+        let (remote_read, remote_write) = tokio::io::split(remote);
+        tokio::spawn(async move {
+            let mut incoming = BufReader::new(remote_read);
+            let mut line = String::new();
+            let _ = incoming.read_line(&mut line).await;
+            drop(remote_write);
+        });
+        let (client_read, client_write) = tokio::io::split(local);
+        let mut transport = Transport {
+            _child: None,
+            stdin: Box::new(client_write),
+            stdout: BufReader::new(Box::new(client_read)),
+            next_id: 0,
+        };
+        assert!(transport
+            .request("ping", json!({}))
+            .await
+            .unwrap_err()
+            .contains("closed"));
+        let (local, remote) = tokio::io::duplex(4096);
+        let (remote_read, mut remote_write) = tokio::io::split(remote);
+        tokio::spawn(async move {
+            let mut incoming = BufReader::new(remote_read);
+            let mut line = String::new();
+            incoming.read_line(&mut line).await.unwrap();
+            remote_write
+                .write_all(br#"{"jsonrpc":"2.0","id":99,"result":{}}"#)
+                .await
+                .unwrap();
+            remote_write.write_all(b"\n").await.unwrap();
+            remote_write.flush().await.unwrap();
+            line.clear();
+            let _ = incoming.read_line(&mut line).await;
+            remote_write
+                .write_all(br#"{"jsonrpc":"2.0","id":2,"error":{"message":"bad"}}"#)
+                .await
+                .unwrap();
+            remote_write.write_all(b"\n").await.unwrap();
+            remote_write.flush().await.unwrap();
+            line.clear();
+            let _ = incoming.read_line(&mut line).await;
+            remote_write
+                .write_all(br#"{"jsonrpc":"2.0","id":3}"#)
+                .await
+                .unwrap();
+            remote_write.write_all(b"\n").await.unwrap();
+            remote_write.flush().await.unwrap();
+            line.clear();
+            let _ = incoming.read_line(&mut line).await;
+            remote_write.write_all(b"not-json\n").await.unwrap();
+            remote_write.flush().await.unwrap();
+        });
+        let (client_read, client_write) = tokio::io::split(local);
+        let mut transport = Transport {
+            _child: None,
+            stdin: Box::new(client_write),
+            stdout: BufReader::new(Box::new(client_read)),
+            next_id: 0,
+        };
+        assert!(transport
+            .request("ping", json!({}))
+            .await
+            .unwrap_err()
+            .contains("ID mismatch"));
+        assert!(transport
+            .request("ping", json!({}))
+            .await
+            .unwrap_err()
+            .contains("bad"));
+        assert!(transport
+            .request("ping", json!({}))
+            .await
+            .unwrap_err()
+            .contains("missing result"));
+        assert!(transport.request("ping", json!({})).await.is_err());
+
+        let with_channel = scoped_arguments(json!({}), 1, 2, Some(3)).unwrap();
+        assert_eq!(with_channel["channel_id"], 3);
         let _ = std::fs::remove_file(conversation_path);
         let _ = std::fs::remove_file(memory_path);
     }

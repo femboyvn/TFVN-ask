@@ -21,6 +21,11 @@ impl ModelLocks {
         Self::open(PathBuf::from(STATE_PATH))
     }
 
+    #[cfg(test)]
+    pub fn open_for_test(path: PathBuf) -> Self {
+        Self::open(path)
+    }
+
     fn open(path: PathBuf) -> Self {
         let entries = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -280,5 +285,35 @@ mod tests {
             Some("claude/claude-opus-5-5")
         );
         assert_eq!(preferred_label(None, None), None);
+    }
+
+    #[test]
+    fn load_ignores_a_bad_file_and_a_failed_save_rolls_back() {
+        let _loaded = ModelLocks::load();
+        assert!(_loaded.get("not-a-real-key").is_none());
+
+        let array_file = path("array.json");
+        fs::write(&array_file, b"[]").unwrap();
+        assert!(ModelLocks::open(array_file.clone())
+            .get(&guild_key(1, 2, 3))
+            .is_none());
+        let _ = fs::remove_file(&array_file);
+
+        let directory = path("directory");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        assert!(ModelLocks::open(directory.clone())
+            .get(&guild_key(1, 2, 3))
+            .is_none());
+        let _ = fs::remove_dir_all(&directory);
+
+        let parent = path("not-a-directory");
+        fs::write(&parent, b"x").unwrap();
+        let locks = ModelLocks::open(parent.join("locks.json"));
+        let key = guild_key(4, 5, 6);
+        assert!(locks.remember(&key, "local/demo").is_err());
+        assert!(locks.get(&key).is_none());
+        locks.clear(&key).unwrap();
+        let _ = fs::remove_file(parent);
     }
 }

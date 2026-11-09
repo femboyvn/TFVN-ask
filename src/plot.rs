@@ -983,4 +983,31 @@ mod tests {
             "Calculation result is too large"
         );
     }
+
+    #[tokio::test]
+    async fn renderer_reports_a_missing_backend_and_bounds_its_reads() {
+        let mut reader = &b"abcdefghij"[..];
+        let capped = read_capped(&mut reader, 4).await;
+        assert!(capped.overflow);
+        assert_eq!(capped.bytes, b"abcd");
+        assert!(renderer_missing(b"ModuleNotFoundError: matplotlib"));
+        assert!(renderer_missing(b"No module named matplotlib"));
+        assert!(!renderer_missing(b"syntax error"));
+        assert_eq!(first_note(b"\nboom\nnext"), "boom");
+        assert_eq!(first_note(b"   "), "");
+        let encoded = base64_encode(&[0, 1, 62, 63]);
+        assert!(encoded.contains('+') || encoded.contains('/'));
+        assert!(base64_decode("!!!!").is_err());
+        assert!(base64_decode("abc").is_err());
+        assert_eq!(base64_value(b'+'), Some(62));
+        assert_eq!(base64_value(b'/'), Some(63));
+        assert_eq!(base64_value(b'?'), None);
+        let error = render(&json!({"series":[{"points":[{"y":1},{"y":2}]}]}))
+            .await
+            .unwrap_err();
+        assert!(
+            error == RENDERER_UNAVAILABLE || error == CHART_FAILED,
+            "{error}"
+        );
+    }
 }

@@ -305,4 +305,16 @@ mod tests {
             "Calculation result is too large"
         );
     }
+
+    #[test]
+    fn unary_plus_and_fractional_factorials_stay_finite() {
+        assert_eq!(evaluate("+4").unwrap(), 4.0);
+        assert!(evaluate("x_").is_err());
+        let reflected = evaluate("(-0.5)!").unwrap();
+        assert!(reflected.is_finite() && reflected > 0.0, "{reflected}");
+        assert_eq!(
+            evaluate("1e308!").unwrap_err(),
+            "Calculation result is too large"
+        );
+    }
 }

@@ -1389,5 +1389,175 @@ mod tests {
         assert!(is_discord_attachment_url(
             "https://media.discordapp.net/attachments/1/2/cat.png?ex=1"
         ));
+        assert!(!is_discord_attachment_url("https://cdn.discordapp.com/a b"));
+        assert!(!is_discord_attachment_url("https://cdn.discordapp.com"));
+    }
+
+    fn sample_attachment(
+        id: u64,
+        filename: &str,
+        content_type: &str,
+        size: u64,
+    ) -> ForumAttachment {
+        ForumAttachment {
+            id,
+            filename: filename.to_owned(),
+            content_type: content_type.to_owned(),
+            size,
+            url: format!("https://cdn.discordapp.com/attachments/1/{id}/{filename}"),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn attachment_classes_follow_the_media_type_or_the_extension() {
+        let images = [
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/gif",
+            "image/webp",
+        ];
+        for media in images {
+            assert_eq!(
+                classify_attachment("file.bin", media),
+                AttachmentClass::Image
+            );
+        }
+        assert_eq!(
+            classify_attachment("file.bin", "application/pdf"),
+            AttachmentClass::Pdf
+        );
+        for media in [
+            "text/plain",
+            "application/json",
+            "application/xml",
+            "application/javascript",
+            "application/x-javascript",
+            "application/yaml",
+            "application/x-yaml",
+            "application/toml",
+            "application/sql",
+            "application/x-sh",
+            "application/csv",
+        ] {
+            assert_eq!(
+                classify_attachment("file.bin", media),
+                AttachmentClass::Text
+            );
+        }
+        assert_eq!(
+            classify_attachment("file.bin", "application/zip"),
+            AttachmentClass::Other
+        );
+        for extension in [
+            "png", "jpg", "jpeg", "gif", "webp", "txt", "md", "markdown", "csv", "json", "log",
+            "xml", "yaml", "yml", "toml", "rs", "py", "js", "ts", "tsx", "jsx", "html", "css",
+            "sh", "sql", "ini", "cfg", "conf", "java", "go", "c", "h", "cpp", "rb", "php", "lua",
+            "zig", "kt", "swift", "vue", "svelte",
+        ] {
+            let class = classify_attachment(&format!("notes.{extension}"), "");
+            assert_ne!(class, AttachmentClass::Other, "{extension}");
+        }
+        assert_eq!(classify_attachment("notes.pdf", ""), AttachmentClass::Pdf);
+        assert_eq!(
+            classify_attachment("notes.bin", "application/octet-stream"),
+            AttachmentClass::Other
+        );
+        for (filename, media) in [
+            ("a.png", "image/png"),
+            ("a.gif", "image/gif"),
+            ("a.webp", "image/webp"),
+            ("a.jpg", "image/jpeg"),
+            ("a.jpeg", "image/jpg"),
+            ("a.png", ""),
+            ("a.gif", ""),
+            ("a.webp", ""),
+            ("a.jpg", ""),
+        ] {
+            assert!(image_media_type(filename, media).starts_with("image/"));
+        }
+    }
+
+    #[test]
+    fn model_content_reads_text_images_and_skipped_files() {
+        assert_eq!(
+            user_transcript(
+                "Ada",
+                "",
+                &[sample_attachment(1, "note.txt", "text/plain", 4)]
+            ),
+            "Ada:\n[text file: note.txt]"
+        );
+        let named = ForumMessage {
+            id: 1,
+            author_id: 2,
+            author_name: "Ada".into(),
+            is_bot: false,
+            reference_id: None,
+            content: String::new(),
+            attachments: vec![
+                sample_attachment(1, "a.txt", "text/plain", 1),
+                sample_attachment(2, "b.txt", "text/plain", 1),
+            ],
+        };
+        assert_eq!(attachment_names(&named), "a.txt b.txt");
+        let text = sample_attachment(1, "notes.txt", "text/plain", 8);
+        let image = sample_attachment(2, "cat.jpg", "image/jpeg", 3);
+        let downloads = vec![
+            DownloadResult::bytes(1, b"\xef\xbb\xbfhello\x01there".to_vec()),
+            DownloadResult::bytes(2, b"img".to_vec()),
+            DownloadResult::bytes(3, b"\x01".to_vec()),
+        ];
+        let empty = sample_attachment(3, "blank.txt", "text/plain", 1);
+        let content = model_content("Ada: look", &[text, image, empty], &[], &downloads);
+        let rendered = content.to_string();
+        assert!(rendered.contains("hellothere") || rendered.contains("hello"));
+        assert!(rendered.contains("image/jpeg"));
+        assert!(rendered.contains("blank.txt"));
+        let long = sample_attachment(4, "long.txt", "text/plain", 20);
+        let long_download = DownloadResult::bytes(4, vec![b'a'; MAX_TEXT_ATTACHMENT_CHARS + 5]);
+        let clipped = model_content("Ada:", &[long], &[], &[long_download]);
+        assert!(clipped.to_string().contains(&"a".repeat(100)));
+        let history = history_payloads(
+            &[ForumContextTurn {
+                message: crate::storage::ChatMessage::new("user", "earlier"),
+                attachments: vec![],
+            }],
+            &FetchPlan {
+                fetch: vec![],
+                skipped: vec![],
+            },
+            &[],
+        );
+        assert_eq!(history[0]["role"], "user");
+        assert!(parse_model_tags("demo", Some(" , ")).is_err());
+        let too_many = (0..MAX_FORUM_TAGS)
+            .map(|index| format!("model-{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_model_tags("demo", Some(&too_many)).is_err());
+        assert!(model_tag_payload(
+            &[],
+            &(0..=MAX_FORUM_TAGS)
+                .map(|index| format!("m{index}"))
+                .collect::<Vec<_>>()
+        )
+        .is_err());
+        assert!(model_tag_payload(&[], &[]).unwrap().is_none());
+        let current = vec![
+            sample_attachment(1, "a.png", "image/png", 10),
+            sample_attachment(1, "a.png", "image/png", 10),
+            sample_attachment(2, "empty.png", "image/png", 0),
+            sample_attachment(3, "big.pdf", "application/pdf", MAX_PDF_BYTES + 1),
+            ForumAttachment {
+                url: "https://example.test/file.txt".into(),
+                ..sample_attachment(4, "off.txt", "text/plain", 4)
+            },
+            sample_attachment(5, "data.zip", "application/zip", 4),
+        ];
+        let plan = plan_attachment_fetches(&[], &current);
+        assert_eq!(plan.fetch.len(), 1);
+        assert!(plan.skipped.len() >= 4);
     }
 }

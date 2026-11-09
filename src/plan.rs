@@ -452,5 +452,48 @@ mod tests {
             "Choices must be different."
         );
         assert!(attached_ask(&json!({"ok":true})).is_none());
+        assert!(
+            attached_ask(&json!({"choices_attached":true,"question":"Q","options":[]})).is_none()
+        );
+        assert_eq!(
+            ask(&json!({"options":["A"]})).unwrap_err(),
+            "Missing plan question"
+        );
+        assert_eq!(
+            ask(&json!({"question":1,"options":["A"]})).unwrap_err(),
+            "Plan question must be text"
+        );
+        assert!(ask(&json!({"question":"Q","options":"A"})).is_err());
+        assert!(ask(&json!({"question":"Q","options":["bad\u{1}"]})).is_err());
+        assert_eq!(
+            confirmation("custom", None).unwrap_err(),
+            "Custom needs the member's own wording."
+        );
+        assert_eq!(
+            confirmation("custom", Some("  ")).unwrap_err(),
+            "Custom needs the member's own wording."
+        );
+        assert!(confirmation("1. The goal", None).unwrap().contains("goal"));
+        assert!(confirmation("9", None).is_err());
+        assert!(confirmation("bad\u{1}", None).is_err());
+        assert!(build(&json!({"filename":1,"intention":"go","steps":"walk","roast":"1"})).is_err());
+        assert!(
+            build(&json!({"filename":"plan.md","intention":"go","steps":"walk","roast":1}))
+                .is_err()
+        );
+        assert!(build(&json!({"filename":"plan.md","steps":"walk","roast":"1"})).is_err());
+        assert!(
+            build(&json!({"filename":"plan.md","intention":1,"steps":"walk","roast":"1"})).is_err()
+        );
+        assert_eq!(
+            build(&json!({
+                "filename":"plan.md",
+                "intention":"Ship the small tool",
+                "steps":"Write it",
+                "roast":"custom — the wording"
+            }))
+            .unwrap()["roast"],
+            "the wording"
+        );
     }
 }

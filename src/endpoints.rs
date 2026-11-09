@@ -684,6 +684,22 @@ where
     }
 }
 
+#[cfg(test)]
+pub fn set_for_test(base_url: &str, model: &str) -> EndpointSet {
+    EndpointSet::parse(
+        &serde_json::json!({
+            "endpoints": [{
+                "name": "local",
+                "base_url": base_url,
+                "api_key": "test-key",
+                "models": [model]
+            }]
+        }),
+        |_| None,
+    )
+    .expect("test endpoint set")
+}
+
 pub fn append_provider_label(text: &str, label: &str) -> String {
     let text = text.trim_end();
     if text.is_empty() {
@@ -1691,5 +1707,126 @@ mod tests {
             failure,
             "The AI endpoint returned HTTP 404. Check the endpoint URL and model name."
         );
+        assert_eq!(
+            retry_in_order(Vec::<Attempt>::new(), |_| async { Ok::<(), String>(()) })
+                .await
+                .unwrap_err(),
+            "No chat endpoint is configured."
+        );
+    }
+
+    #[test]
+    fn config_files_and_tag_names_reject_bad_values() {
+        let directory =
+            std::env::temp_dir().join(format!("knowsphere-endpoints-{}-dir", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        assert!(EndpointSet::load_file(&directory).is_err());
+        let broken = directory.join("broken.json");
+        fs::write(&broken, b"{").unwrap();
+        assert!(expect_err(EndpointSet::load_file(&broken)).contains("JSON"));
+        let file = directory.join("ok.json");
+        fs::write(
+            &file,
+            r#"{"endpoints":[{"name":"local","base_url":"http://127.0.0.1:9/v1","api_key":"test-key","models":["demo","demo"]}]}"#,
+        )
+        .unwrap();
+        assert!(expect_err(EndpointSet::load_file(&file)).contains("Duplicate model"));
+        fs::write(
+            &file,
+            r#"{"endpoints":[{"name":"local","base_url":"ftp://127.0.0.1/v1","api_key":"test-key","models":["demo"]}]}"#,
+        )
+        .unwrap();
+        assert!(expect_err(EndpointSet::load_file(&file)).contains("http or https"));
+        fs::write(
+            &file,
+            r#"{"endpoints":[{"name":"local","base_url":"https://127.0.0.1/v1","api_key_env":"not a name","models":["demo"]}]}"#,
+        )
+        .unwrap();
+        assert!(expect_err(EndpointSet::load_file(&file)).contains("api_key_env"));
+        fs::write(
+            &file,
+            r#"{"endpoints":[{"name":"local","base_url":"https://127.0.0.1/v1","api_key_env":"MISSING_ENDPOINT_KEY","models":["demo"]}]}"#,
+        )
+        .unwrap();
+        assert!(expect_err(EndpointSet::load_file(&file)).contains("missing"));
+        fs::write(
+            &file,
+            r#"{"endpoints":[{"name":"","base_url":"https://127.0.0.1/v1","api_key":"test-key","models":[]}]}"#,
+        )
+        .unwrap();
+        assert!(EndpointSet::load_file(&file).is_err());
+        let _ = fs::remove_dir_all(&directory);
+
+        assert!(discord_tag_name(&"-".repeat(20), "m", &[]).is_err());
+        assert!(provider_forms("openai-pro-gateway-extra").len() > 1);
+        assert!(drop_leading_tokens("a-").is_empty());
+        assert!(strip_leading_token("openai", "openai").is_none());
+        assert!(chat_completions_url("local", "not a url").is_err());
+        assert!(provider_name_from_base_url("not a url").is_err());
+        assert!(!valid_env_name("1BAD"));
+        assert_eq!(
+            expect_err(EndpointSet::from_environment_values(
+                "test-key",
+                "gpt-4o-mini",
+                "https://api.openai.com/v1",
+                Some("bad name"),
+                None,
+            )),
+            "OPENAI_PROVIDER must contain 1 to 40 letters, digits, dots, underscores, or hyphens."
+        );
+        let _set = set_for_test("http://127.0.0.1:9/v1", "demo");
+        assert_eq!(_set.default_model(), "demo");
+    }
+
+    #[test]
+    fn process_environment_reports_a_missing_key_and_an_empty_path() {
+        let _restore_key = RestoreEnv::capture("OPENAI_API_KEY");
+        let _restore_model = RestoreEnv::capture("OPENAI_MODEL");
+        let _restore_config = RestoreEnv::capture("ENDPOINTS_CONFIG");
+        // SAFETY: RestoreEnv puts the captured values back when this test ends.
+        unsafe {
+            env::set_var("OPENAI_API_KEY", "");
+            env::remove_var("OPENAI_MODEL");
+        }
+        assert!(expect_err(EndpointSet::from_process_env(None)).contains("OPENAI_API_KEY"));
+        // SAFETY: RestoreEnv puts the captured values back when this test ends.
+        unsafe {
+            env::set_var("OPENAI_API_KEY", "test-key");
+            env::set_var("OPENAI_MODEL", " ");
+        }
+        assert!(expect_err(EndpointSet::from_process_env(None)).contains("OPENAI_MODEL"));
+        // SAFETY: RestoreEnv puts the captured values back when this test ends.
+        unsafe { env::set_var("ENDPOINTS_CONFIG", " ") };
+        assert!(configured_path().unwrap_err().contains("empty"));
+        // SAFETY: RestoreEnv puts the captured values back when this test ends.
+        unsafe { env::set_var("ENDPOINTS_CONFIG", "/tmp/knowsphere-endpoints-test.json") };
+        assert!(configured_path().unwrap().is_some());
+    }
+
+    struct RestoreEnv {
+        name: &'static str,
+        value: Option<String>,
+    }
+
+    impl RestoreEnv {
+        fn capture(name: &'static str) -> Self {
+            Self {
+                name,
+                value: env::var(name).ok(),
+            }
+        }
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            // SAFETY: this puts back the value captured before the test changed it.
+            unsafe {
+                match self.value.take() {
+                    Some(value) => env::set_var(self.name, value),
+                    None => env::remove_var(self.name),
+                }
+            }
+        }
     }
 }

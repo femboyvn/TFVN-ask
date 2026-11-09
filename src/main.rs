@@ -4540,4 +4540,743 @@ mod tests {
         assert!(report_line("Momo", "<@123>", link).is_none());
         assert!(report_line("Momo", &"a".repeat(1000), link).unwrap().len() < 800);
     }
+
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct TempPaths(Vec<PathBuf>);
+
+    impl Drop for TempPaths {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    struct RestoreEnv {
+        name: &'static str,
+        value: Option<String>,
+    }
+
+    impl RestoreEnv {
+        fn capture(name: &'static str) -> Self {
+            Self {
+                name,
+                value: env::var(name).ok(),
+            }
+        }
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            // SAFETY: this puts back the value captured before the test changed it.
+            unsafe {
+                match self.value.take() {
+                    Some(value) => env::set_var(self.name, value),
+                    None => env::remove_var(self.name),
+                }
+            }
+        }
+    }
+
+    fn facts() -> skills::ChannelFacts {
+        skills::ChannelFacts::new("general", "text", None, false, 1, 2)
+    }
+
+    fn text_payload(text: &str) -> String {
+        json!({"choices":[{"message":{"role":"assistant","content":text}}]}).to_string()
+    }
+
+    fn empty_payload() -> String {
+        json!({"choices":[{"message":{"role":"assistant","content":"   "}}]}).to_string()
+    }
+
+    fn tool_payload(calls: &[(&str, &str, &str)]) -> String {
+        let calls = calls
+            .iter()
+            .map(|(id, name, arguments)| {
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments}
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":calls}}]})
+            .to_string()
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && buf.len() < 256 * 1024 {
+            let read =
+                tokio::time::timeout(Duration::from_millis(200), socket.read(&mut chunk)).await;
+            match read {
+                Ok(Ok(0)) => break,
+                Ok(Ok(count)) => {
+                    buf.extend_from_slice(&chunk[..count]);
+                    if http_request_complete(&buf) {
+                        break;
+                    }
+                }
+                _ => {
+                    if http_request_complete(&buf) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn http_request_complete(buf: &[u8]) -> bool {
+        let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") else {
+            return false;
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let length = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        });
+        match length {
+            Some(length) => buf.len() >= header_end + 4 + length,
+            None => true,
+        }
+    }
+
+    async fn serve_responses(responses: Vec<(u16, String)>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut responses = responses.into_iter();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                read_http_request(&mut socket).await;
+                let (status, body) = responses
+                    .next()
+                    .unwrap_or((500, "no scripted response".to_owned()));
+                let reason = if status == 200 { "OK" } else { "Error" };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        format!("http://{address}/v1")
+    }
+
+    async fn test_state(base_url: &str) -> (State, TempPaths) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        let history = dir.join(format!("knowsphere-main-{pid}-{id}-history.json"));
+        let memory = dir.join(format!("knowsphere-main-{pid}-{id}-memory.json"));
+        let locks = dir.join(format!("knowsphere-main-{pid}-{id}-locks.json"));
+        let _ = std::fs::remove_file(&history);
+        let _ = std::fs::remove_file(&memory);
+        let _ = std::fs::remove_file(&locks);
+        let memory_mcp = MemoryMcp::connect_for_test(history.clone(), memory.clone())
+            .await
+            .unwrap();
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let state = State {
+            config: Config {
+                discord_token: "test-token".to_owned(),
+                endpoints: endpoints::set_for_test(base_url, "demo"),
+                command_prefix: "!knowsphere".to_owned(),
+                wake_names: parse_wake_names("KnownSphere,TransGPT").unwrap(),
+                forum_channel: None,
+                forum_models: Vec::new(),
+            },
+            http,
+            memory_mcp,
+            member_locks: Mutex::new(HashMap::new()),
+            last_request: Mutex::new(HashMap::new()),
+            bot_id: AtomicU64::new(42),
+            forum: None,
+            forum_channel_cache: Mutex::new(HashMap::new()),
+            spent_retries: Mutex::new(HashSet::new()),
+            model_rewrites: Mutex::new(HashSet::new()),
+            model_locks: ModelLocks::open_for_test(locks.clone()),
+        };
+        (state, TempPaths(vec![history, memory, locks]))
+    }
+
+    fn sample_message(name: &str, content: &str, id: u64) -> Message {
+        let mut message = Message::default();
+        message.id = MessageId::new(id);
+        message.channel_id = ChannelId::new(2);
+        message.author.name = name.to_owned();
+        message.author.global_name = Some(name.to_owned());
+        message.content = content.to_owned();
+        message
+    }
+
+    #[tokio::test]
+    async fn member_cooldown_and_model_attempts_stay_local() {
+        let (state, _files) = test_state("http://127.0.0.1:9/v1").await;
+        assert_eq!(state.cooldown_remaining("1:2").await, 0);
+        assert!(state.cooldown_remaining("1:2").await > 0);
+        assert!(state.cooldown_left("1:2").await > 0);
+        assert_eq!(state.cooldown_left("9:9").await, 0);
+        let first = state.lock_for("1:2").await;
+        let second = state.lock_for("1:2").await;
+        assert!(Arc::ptr_eq(&first, &second));
+        let attempts = state.attempts_for(None);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].model, "demo");
+        assert!(attempts[0].url.contains("127.0.0.1:9"));
+        let pinned = state.attempts_for(Some("local/demo"));
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].label(), "local/demo");
+        let fallback = state.attempts_for(Some("missing/nope"));
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].model, "demo");
+    }
+
+    #[tokio::test]
+    async fn chat_posts_report_status_parse_and_transport_failures() {
+        let base = serve_responses(vec![
+            (200, text_payload("hello")),
+            (401, "{}".to_owned()),
+            (200, "nope".to_owned()),
+        ])
+        .await;
+        let (state, _files) = test_state(&base).await;
+        let messages = [json!({"role":"user","content":"hi"})];
+        let attempt = state.attempts_for(None).into_iter().next().unwrap();
+        let payload = state
+            .post_chat_attempt(&attempt, &messages, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(payload["choices"][0]["message"]["content"], "hello");
+        let denied = state
+            .post_chat_attempt(&attempt, &messages, None, 0)
+            .await
+            .unwrap_err();
+        assert!(denied.contains("401"));
+        assert!(denied.contains("API key"));
+        let parsed = state
+            .post_chat_attempt(&attempt, &messages, None, 0)
+            .await
+            .unwrap_err();
+        assert!(parsed.contains("non-JSON"));
+
+        let (offline, _offline_files) = test_state("http://127.0.0.1:1/v1").await;
+        let refused = offline
+            .post_chat_attempt(
+                &offline.attempts_for(None).into_iter().next().unwrap(),
+                &messages,
+                None,
+                0,
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("Could not reach") || refused.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn completions_retry_empty_payloads_then_stop() {
+        let base = serve_responses(vec![
+            (200, text_payload("plain answer")),
+            (200, json!({"choices":[]}).to_string()),
+            (200, empty_payload()),
+            (200, empty_payload()),
+            (200, text_payload("after empty")),
+            (200, empty_payload()),
+            (200, empty_payload()),
+            (200, empty_payload()),
+        ])
+        .await;
+        let (state, _files) = test_state(&base).await;
+        let messages = [ChatMessage::new("user", "hi")];
+        let (text, label) = state
+            .complete_text_messages(&messages, None, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(text, "plain answer");
+        assert_eq!(label, "local/demo");
+        let missing = state
+            .complete_message(&messages, None, 0)
+            .await
+            .unwrap_err();
+        assert!(missing.contains("no completion"));
+        let facts = facts();
+        let base_messages = [json!({"role":"user","content":"hi"})];
+        let attempt = state.attempts_for(None).into_iter().next().unwrap();
+        let (text, images, files, ask) = state
+            .complete_chat_attempt(&base_messages, attempt, &facts)
+            .await
+            .unwrap();
+        assert_eq!(text, "after empty");
+        assert!(images.is_empty());
+        assert!(files.is_empty());
+        assert!(ask.is_none());
+        let attempt = state.attempts_for(None).into_iter().next().unwrap();
+        let empty = state
+            .complete_chat_attempt(&base_messages, attempt, &facts)
+            .await
+            .unwrap_err();
+        assert!(empty.contains("empty response"));
+    }
+
+    #[tokio::test]
+    async fn tool_rounds_attach_a_file_and_then_stop() {
+        let export_args = r#"{"filename":"notes.md","parts":[{"kind":"markdown","body":"hello"}]}"#;
+        let calculate_args = r#"{"expression":"2+2"}"#;
+        let mut responses = vec![
+            (200, tool_payload(&[("exp", "export_file", export_args)])),
+            (200, text_payload("Saved.")),
+            (200, tool_payload(&[("calc", "calculate", calculate_args)])),
+            (200, text_payload("The answer is 4.")),
+            (200, tool_payload(&[("ctx", "channel_context", "{}")])),
+            (200, text_payload("This is general.")),
+            (200, tool_payload(&[("bad", "calculate", "nope")])),
+            (200, text_payload("recovered")),
+            (
+                200,
+                tool_payload(&[
+                    ("a", "calculate", calculate_args),
+                    ("b", "calculate", calculate_args),
+                    ("c", "calculate", calculate_args),
+                    ("d", "calculate", calculate_args),
+                    ("e", "calculate", calculate_args),
+                ]),
+            ),
+        ];
+        for id in ["0", "1", "2", "3"] {
+            responses.push((200, tool_payload(&[(id, "calculate", calculate_args)])));
+        }
+        let base = serve_responses(responses).await;
+        let (state, _files) = test_state(&base).await;
+        let facts = facts();
+        let mut messages = Vec::new();
+        let mut round = ChatToolRound::default();
+        let missing_id = state
+            .record_tool_round(
+                &mut messages,
+                &json!({}),
+                &[json!({"function":{"name":"calculate","arguments":"{}"}})],
+                &facts,
+                &mut round,
+            )
+            .await
+            .unwrap_err();
+        assert!(missing_id.contains("no ID"));
+        let missing_function = state
+            .one_tool_content(&json!({"id":"1"}), &facts, &mut round)
+            .await
+            .unwrap_err();
+        assert!(missing_function.contains("no function"));
+        let no_choice = state
+            .finish_chat_payload(&json!({"choices":[]}), &facts, &mut messages, &mut round)
+            .await
+            .unwrap_err();
+        assert!(no_choice.contains("no completion"));
+
+        let base_messages = [json!({"role":"user","content":"hi"})];
+        let (text, _images, files, _ask) = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, "Saved.");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "notes.md");
+        assert_eq!(files[0].1, b"hello");
+        let (text, _, _, _) = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, "The answer is 4.");
+        let (text, _, _, _) = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, "This is general.");
+        let (text, _, _, _) = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, "recovered");
+        let too_many = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+            )
+            .await
+            .unwrap_err();
+        assert!(too_many.contains("too many tools"));
+        let consecutive = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+            )
+            .await
+            .unwrap_err();
+        assert!(consecutive.contains("too many consecutive"));
+    }
+
+    #[tokio::test]
+    async fn chat_response_uses_memory_and_a_thread_title_falls_back() {
+        let memory_calls = [
+            ("1", "not_a_memory_tool", "{}"),
+            ("2", "memory_update", "not-json"),
+            ("3", "memory_update", r#"{"changes":[]}"#),
+            ("4", "memory_forget", "{}"),
+            ("5", "memory_status", "{}"),
+            ("6", "memory_on", "{}"),
+            ("7", "memory_off", "{}"),
+        ];
+        let base = serve_responses(vec![
+            (200, text_payload("Hello from the model")),
+            (200, text_payload("Still here")),
+            (200, tool_payload(&memory_calls)),
+            (200, text_payload("\"Bake bread tonight\"")),
+        ])
+        .await;
+        let (state, _files) = test_state(&base).await;
+        state
+            .memory_mcp
+            .call(
+                "memory_update",
+                json!({"changes":[{"field":"nickname","action":"set","value":"Momo"}]}),
+                1,
+                2,
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .memory_mcp
+            .call(
+                "conversation_append",
+                json!({"prompt":"earlier","response":"noted"}),
+                1,
+                2,
+                Some(3),
+            )
+            .await
+            .unwrap();
+        let scope = ChatScope {
+            guild: 1,
+            user: 2,
+            channel: 3,
+            phase: Some(PlanPhase::Opening),
+        };
+        let action = MemoryAction {
+            notes: vec!["No memory action".to_owned()],
+            skip_history: false,
+        };
+        let history = [json!({"role":"user","content":"earlier question"})];
+        let reply = state
+            .generate_chat_response(
+                &json!("What next?"),
+                scope,
+                &action,
+                Some(&history),
+                None,
+                &facts(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "Hello from the model");
+        assert_eq!(reply.label, "local/demo");
+        let scope = ChatScope {
+            guild: 1,
+            user: 2,
+            channel: 3,
+            phase: None,
+        };
+        let reply = state
+            .generate_chat_response(
+                &json!("And then?"),
+                scope,
+                &MemoryAction::default(),
+                None,
+                Some("local/demo"),
+                &facts(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "Still here");
+        assert_eq!(reply.label, "local/demo");
+        let routed = state.route_memory("please forget me", 1, 2).await.unwrap();
+        let notes = routed.notes.join("\n");
+        assert!(notes.contains("unsupported memory tool"));
+        assert!(notes.contains("invalid tool arguments"));
+        assert!(notes.contains("memory_update failed"));
+        assert!(notes.contains("memory_forget"));
+        assert!(notes.contains("memory_status skipped"));
+        assert!(notes.contains("memory_on skipped"));
+        assert!(notes.contains("Additional memory tool calls were skipped."));
+        assert!(routed.skip_history);
+        assert_eq!(
+            state.generate_thread_title("how do I bake bread").await,
+            "Bake bread tonight"
+        );
+
+        let (offline, _offline_files) = test_state("http://127.0.0.1:1/v1").await;
+        assert_eq!(
+            offline.generate_thread_title("how do cats nap").await,
+            "how do cats nap"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_override_is_task_local() {
+        assert!(model_override().is_none());
+        MODEL_OVERRIDE
+            .scope("local/demo".to_owned(), async {
+                assert_eq!(model_override().as_deref(), Some("local/demo"));
+            })
+            .await;
+        assert!(model_override().is_none());
+    }
+
+    #[test]
+    fn prompts_reports_buttons_and_charts_cover_the_remaining_helpers() {
+        assert!(MessageReport::Summary.instruction().contains("Summarize"));
+        assert_eq!(MessageReport::Summary.default_count(), 10);
+        assert!(MessageReport::Actions.instruction().contains("action"));
+        assert_eq!(MessageReport::Actions.default_count(), 30);
+        assert!(MessageReport::Decisions.instruction().contains("decisions"));
+        assert_eq!(MessageReport::Decisions.default_count(), 30);
+
+        assert!(parse_wake_names("a").is_err());
+        assert!(parse_wake_names("bad!").is_err());
+        let many = (0..13)
+            .map(|index| format!("name{index:02}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_wake_names(&many).unwrap_err().contains("12"));
+        let names = parse_wake_names("KnownSphere,TransGPT").unwrap();
+        assert_eq!(strip_wake_name("heyKnownSphere hi", &names), None);
+        assert_eq!(strip_wake_name("KnownSphereX hi", &names), None);
+        assert_eq!(strip_wake_name("yo, KnownSphere", &names), Some(""));
+
+        let mut planned = sample_message("Ada", "<@1> /plan learn Rust", 4);
+        let prompt = build_chat_prompt("next", &[planned.clone()], true);
+        assert!(prompt.contains("Ada:"));
+        assert!(prompt.contains("learn Rust"));
+        assert!(prompt.contains("Member's message: next"));
+        planned.content.clear();
+        let prompt = build_chat_prompt("hello", &[planned], false);
+        assert!(prompt.contains("Member's message: hello"));
+        assert!(!prompt.contains("Ada:"));
+
+        let member: serenity::all::PartialMember = serde_json::from_str(
+            r#"{"nick":"Nick","roles":[],"joined_at":null,"premium_since":null,"guild_id":null,"user":null,"permissions":null,"unusual_dm_activity_until":null,"avatar":null,"banner":null,"avatar_decoration_data":null}"#,
+        )
+        .unwrap();
+        let mut nicknamed = sample_message("Ada", "/plan ship it", 8);
+        nicknamed.member = Some(Box::new(member));
+        let prompt = build_chat_prompt("go", &[nicknamed], true);
+        assert!(prompt.contains("Nick:"));
+        assert!(prompt.contains("ship it"));
+
+        let mut bot = sample_message("Bot", "ignore me", 1);
+        bot.author.bot = true;
+        let mut ada = sample_message("Ada", "hello <@5>", 3);
+        ada.author.id = serenity::all::UserId::new(5);
+        let mut mentioned = serenity::all::User::default();
+        mentioned.id = serenity::all::UserId::new(5);
+        mentioned.name = "ada_user".to_owned();
+        mentioned.global_name = Some("Ada".to_owned());
+        ada.mentions.push(mentioned);
+        let lines = recent_report_lines(&[bot, ada], 1);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("hello Ada"));
+        assert!(lines[0].contains("https://discord.com/channels/1/2/3"));
+
+        assert_eq!(
+            endpoint_status_error(StatusCode::UNAUTHORIZED),
+            "The AI endpoint returned HTTP 401. Check the API key."
+        );
+        assert!(endpoint_status_error(StatusCode::FORBIDDEN).contains("403"));
+        assert!(endpoint_status_error(StatusCode::NOT_FOUND).contains("404"));
+        assert!(endpoint_status_error(StatusCode::TOO_MANY_REQUESTS).contains("429"));
+        assert!(endpoint_status_error(StatusCode::INTERNAL_SERVER_ERROR).contains("500"));
+        assert!(has_completion_message(&json!({"choices":[{"message":{}}]})));
+        assert!(!has_completion_message(&json!({"choices":[]})));
+        assert_eq!(
+            extract_result_text(&json!({"choices":[{"message":{"refusal":"  no  "}}]})).unwrap(),
+            "no"
+        );
+        assert!(
+            extract_result_text(&json!({"choices":[{"message":{"content":[{"text":"  "}]}}]}))
+                .is_err()
+        );
+        assert!(empty_completion_detail(&json!({})).contains("finish_reason="));
+
+        let mut chart = json!({"image_png_base64":"iVBORw0KGgpoZWxsbw==","filename":"plot.png"});
+        let mut round = ChatToolRound::default();
+        collect_tool_payload("plot", &mut chart, &mut round);
+        assert_eq!(round.images.len(), 1);
+        assert_eq!(chart["image_attached"], true);
+        let mut missing = json!({"ok": true});
+        collect_tool_payload("plot", &mut missing, &mut round);
+        assert_eq!(round.images.len(), 1);
+        let mut bad = json!({"image_png_base64": 1});
+        collect_tool_payload("plot", &mut bad, &mut round);
+        assert!(bad["error"].as_str().unwrap().contains("unusable"));
+        let mut plain = json!({"saved": true});
+        collect_tool_payload("export_file", &mut plain, &mut round);
+        assert!(round.files.is_empty());
+
+        assert_eq!(visible_reply("", "local/demo", false, false), "local/demo");
+        let ask = plan::PlanAsk {
+            question: "Q".to_owned(),
+            options: Vec::new(),
+        };
+        let (shown, attached) = outgoing_reply("caption", Some(&ask), false);
+        assert_eq!(shown, "caption");
+        assert!(attached.is_none());
+        let options = vec!["A".to_owned()];
+        let controls = choice_controls(7, &options);
+        assert_eq!(controls.choices.unwrap().0, 7);
+        assert!(controls.plan_again.is_none());
+
+        let charts = chart_attachments(&[vec![1, 2], vec![3]]);
+        assert_eq!(charts[0].filename, "plot.png");
+        assert_eq!(charts[1].filename, "plot-2.png");
+        let one_file = [("notes.md".to_owned(), vec![9u8])];
+        let attached = reply_attachments(&[vec![1], vec![2]], &one_file);
+        assert_eq!(attached.len(), 3);
+        assert_eq!(attached[0].filename, "plot.png");
+        assert_eq!(attached[2].filename, "notes.md");
+        let many_files = (0..12)
+            .map(|index| (format!("f{index}.md"), vec![1]))
+            .collect::<Vec<_>>();
+        assert_eq!(reply_attachments(&[], &many_files).len(), 10);
+
+        let specs = (0..25)
+            .map(|index| (format!("Label {index}"), format!("id-{index}")))
+            .collect::<Vec<_>>();
+        assert_eq!(button_rows(specs).len(), 4);
+        let rows = button_rows(vec![
+            (String::new(), "id".to_owned()),
+            ("Keep".to_owned(), "x".repeat(101)),
+            ("Own words".to_owned(), "plan-choice:1:custom".to_owned()),
+        ]);
+        assert_eq!(rows.len(), 1);
+
+        let _modal = custom_choice_modal(7);
+        let _roast = custom_roast_modal(4);
+        let _notice = ephemeral_notice("Please wait.");
+        let _updated = replace_notice("Done.");
+        let row = model_select_row(
+            "model-pick:1:2",
+            &[("demo".to_owned(), "local/demo".to_owned())],
+        );
+        let _menu = public_menu("Which model?", row);
+        assert!(!is_retry_emoji(&ReactionType::Custom {
+            animated: false,
+            id: serenity::all::EmojiId::new(1),
+            name: None,
+        }));
+        assert!(is_retry_emoji(&retry_emoji()));
+        let reaction: MessageReaction = serde_json::from_str(
+            r#"{"count":1,"count_details":{"burst":0,"normal":1},"me":true,"me_burst":false,"emoji":{"name":"🔄"},"burst_colors":[]}"#,
+        )
+        .unwrap();
+        assert!(message_has_bot_retry(&[reaction]));
+        let quiet: MessageReaction = serde_json::from_str(
+            r#"{"count":1,"count_details":{"burst":0,"normal":1},"me":false,"me_burst":false,"emoji":{"name":"🔄"},"burst_colors":[]}"#,
+        )
+        .unwrap();
+        assert!(!message_has_bot_retry(&[quiet]));
+        let _timeout = discord_send_timeout();
+        assert_eq!(present_topic(None), None);
+        assert_eq!(present_topic(Some(" \n")), None);
+        assert_eq!(present_topic(Some("hang out")), Some("hang out"));
+    }
+
+    #[tokio::test]
+    async fn forum_downloads_stop_before_a_foreign_host() {
+        let http = reqwest::Client::new();
+        let discord = "https://cdn.discordapp.com/attachments/1/2/a.txt";
+        let text_limit =
+            forum::attachment_byte_limit(forum::classify_attachment("a.txt", "text/plain"))
+                .unwrap();
+        let plan = forum::FetchPlan {
+            fetch: vec![
+                forum_attachment(1, "a.zip", "application/zip", 10, discord),
+                forum_attachment(2, "empty.txt", "text/plain", 0, discord),
+                forum_attachment(3, "big.txt", "text/plain", text_limit + 1, discord),
+                forum_attachment(
+                    4,
+                    "off.txt",
+                    "text/plain",
+                    4,
+                    "https://example.test/off.txt",
+                ),
+            ],
+            skipped: Vec::new(),
+        };
+        let downloads = download_forum_attachments(&http, &plan).await;
+        assert_eq!(downloads.len(), 4);
+        let rendered = forum::model_content("Ada:", &plan.fetch, &[], &downloads).to_string();
+        assert!(rendered.contains("unsupported type"));
+        assert!(rendered.contains("is empty"));
+        assert!(rendered.contains("too large"));
+        assert!(rendered.contains("could not be downloaded"));
+    }
+
+    fn forum_attachment(
+        id: u64,
+        filename: &str,
+        content_type: &str,
+        size: u64,
+        url: &str,
+    ) -> forum::ForumAttachment {
+        forum::ForumAttachment {
+            id,
+            filename: filename.to_owned(),
+            content_type: content_type.to_owned(),
+            size,
+            url: url.to_owned(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn config_load_reports_a_missing_discord_token() {
+        let _restore = RestoreEnv::capture("DISCORD_TOKEN");
+        // SAFETY: RestoreEnv puts the captured value back when this test ends.
+        unsafe { env::set_var("DISCORD_TOKEN", "") };
+        let error = match Config::load() {
+            Err(error) => error,
+            Ok(_) => panic!("expected a missing token"),
+        };
+        assert!(error.contains("DISCORD_TOKEN"));
+        assert!(!error.contains("test-token"));
+    }
 }

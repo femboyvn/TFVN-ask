@@ -102,6 +102,31 @@ impl EndpointSet {
             .unwrap_or_else(|| self.default_model.clone())
     }
 
+    /// One configured `provider/model` pair. A locked chat does not walk other endpoints.
+    pub fn pinned_attempt(&self, label: &str) -> Result<Attempt, String> {
+        let Some((provider, model)) = label.split_once('/') else {
+            return Err("A locked model must be provider/model.".into());
+        };
+        if provider.is_empty() || model.is_empty() || model.contains('/') {
+            return Err("A locked model must be provider/model.".into());
+        }
+        let Some(endpoint) = self.endpoint_named(provider) else {
+            return Err(format!(
+                "Locked model provider {provider} is not configured."
+            ));
+        };
+        let Some(configured) = endpoint
+            .models
+            .iter()
+            .find(|candidate| candidate.eq_ignore_ascii_case(model))
+        else {
+            return Err(format!(
+                "Locked model {label} is not listed on that endpoint."
+            ));
+        };
+        Ok(endpoint.attempt(configured))
+    }
+
     pub fn describe(&self) -> String {
         self.attempts(&self.default_model)
             .iter()
@@ -1485,6 +1510,17 @@ mod tests {
                 "primary/gpt-4o-mini"
             ]
         );
+    }
+
+    #[test]
+    fn pinned_attempt_is_one_configured_pair() {
+        let set = sample_set();
+        let attempt = set.pinned_attempt("backup/claude-opus-5-5").unwrap();
+        assert_eq!(attempt.label(), "backup/claude-opus-5-5");
+        assert!(set.pinned_attempt("claude-opus-5-5").is_err());
+        assert!(set.pinned_attempt("missing/claude-opus-5-5").is_err());
+        assert!(set.pinned_attempt("backup/missing").is_err());
+        assert!(set.pinned_attempt("backup/").is_err());
     }
 
     #[test]

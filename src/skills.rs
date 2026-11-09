@@ -1,8 +1,9 @@
-//! Read-only chat tools for live information and local utilities.
+//! Read-only chat tools for live information, plans, and local utilities.
 
 use crate::calculator;
 use crate::export;
 use crate::knowledge;
+use crate::plan;
 use crate::plot;
 use rand::{rngs::OsRng, Rng};
 use reqwest::Client;
@@ -97,6 +98,24 @@ pub fn tool_definitions() -> Vec<Value> {
                     "body":{"type":"string","minLength":1,"description":"Full requested text. For excel, CSV with a header row. No length cap other than the finished file size."}
                 },"required":["kind","body"],"additionalProperties":false}}
             },"required":["filename","parts"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"plan",
+            "description":"Attach one Markdown plan during a /plan session, only after the member asks for the file, agrees the draft is ready, or the remaining unknowns would not change the plan. Questions before that are dynamic: one question that follows from their latest answer. Do not call it on the opening /plan message, on a turn that is still a question, for a normal answer, or to invent a goal. filename is the download name, 1 to 60 characters, using letters, digits, spaces, and . _ -. intention is their stated goal. roast is one short line, in their words, for what this plan focuses on, at most 300 characters. steps are the practical steps in their language, using only goals and constraints they stated. Do not invent owners, deadlines, or decisions. When the result says file_attached, write a short caption only. The bot attaches the Markdown file.",
+            "inputSchema":{"type":"object","properties":{
+                "filename":{"type":"string","minLength":1,"maxLength":60,"description":"Download name. The bot uses a .md suffix."},
+                "intention":{"type":"string","minLength":1,"description":"What the member said they want the plan to achieve."},
+                "roast":{"type":"string","minLength":1,"maxLength":300,"description":"One short line, in the member's words, for what this plan focuses on."},
+                "steps":{"type":"string","minLength":1,"description":"Practical steps from the member's stated goal and constraints."}
+            },"required":["filename","intention","steps","roast"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"plan_ask",
+            "description":"Ask the member to pick during a /plan session. question is one short question written for this plan. options is 1 to 8 short choices written for this plan, without numbers and without a custom choice. The bot numbers them as 1: option, 2: option, and adds custom input last. Do not call it for a normal chat, on a turn that writes the plan file, or to invent a goal.",
+            "inputSchema":{"type":"object","properties":{
+                "question":{"type":"string","minLength":1,"maxLength":300,"description":"The question for this plan."},
+                "options":{"type":"array","minItems":1,"maxItems":8,"description":"Choices written for this plan.","items":{"type":"string","minLength":1,"maxLength":75}}
+            },"required":["question","options"],"additionalProperties":false}
         }),
         json!({
             "name":"channel_context",
@@ -268,6 +287,27 @@ pub async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Valu
                 return Err("Unknown export argument".into());
             }
             export::build(arguments)
+        }
+        "plan" => {
+            let object = arguments
+                .as_object()
+                .ok_or("Plan arguments must be an object")?;
+            if object.keys().any(|key| !plan::accepts_argument(key)) {
+                return Err("Unknown plan argument".into());
+            }
+            plan::build(arguments)
+        }
+        "plan_ask" => {
+            let object = arguments
+                .as_object()
+                .ok_or("Plan ask arguments must be an object")?;
+            if object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "question" | "options"))
+            {
+                return Err("Unknown plan ask argument".into());
+            }
+            plan::ask(arguments)
         }
         "channel_context" => channel_context(arguments),
         _ => Err("Unknown skill tool".into()),
@@ -1004,7 +1044,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_tool_rejects_unknown_arguments() {
+    async fn export_and_plan_tools_reject_unknown_arguments() {
         let client = Client::new();
         assert_eq!(
             call(&client, "export_file", &json!({"topic": "notes"}))
@@ -1015,6 +1055,16 @@ mod tests {
         assert_eq!(
             call(&client, "export_file", &json!([])).await.unwrap_err(),
             "Export arguments must be an object"
+        );
+        assert_eq!(
+            call(&client, "plan", &json!({"topic": "notes"}))
+                .await
+                .unwrap_err(),
+            "Unknown plan argument"
+        );
+        assert_eq!(
+            call(&client, "plan", &json!([])).await.unwrap_err(),
+            "Plan arguments must be an object"
         );
     }
 

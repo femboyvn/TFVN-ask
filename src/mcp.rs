@@ -568,6 +568,8 @@ mod tests {
                 "define_word",
                 "search_encyclopedia",
                 "export_file",
+                "plan",
+                "plan_ask",
                 "channel_context",
                 "future_lookup"
             ]
@@ -610,6 +612,38 @@ mod tests {
                 ["body"]
                 .get("maxLength")
                 .is_none()
+        );
+        let plan = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "plan")
+            .unwrap();
+        assert_eq!(
+            plan["function"]["parameters"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            plan["function"]["parameters"]["required"],
+            json!(["filename", "intention", "steps", "roast"])
+        );
+        assert_eq!(
+            plan["function"]["parameters"]["properties"]["roast"]["maxLength"],
+            300
+        );
+        let plan_ask = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "plan_ask")
+            .unwrap();
+        assert_eq!(
+            plan_ask["function"]["parameters"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            plan_ask["function"]["parameters"]["properties"]["options"]["maxItems"],
+            8
+        );
+        assert_eq!(
+            plan_ask["function"]["parameters"]["required"],
+            json!(["question", "options"])
         );
         let channel_context = tools
             .iter()
@@ -678,7 +712,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
         let channel_context = tools["result"]["tools"]
             .as_array()
             .unwrap()

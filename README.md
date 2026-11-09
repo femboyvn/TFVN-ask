@@ -85,7 +85,7 @@ Each member can send a request every 8 seconds. Long answers are split into mess
 
 `summarize`, `actions`, and `decisions` read earlier messages in the channel. They cite Discord message links and skip bot messages.
 
-Outside forum threads, the model starts as `OPENAI_MODEL`. Change model can pick another configured model for that answer.
+Outside forum threads, the first question uses `OPENAI_MODEL`. Later questions in that chat stay on that model. Change model picks another configured model and keeps it. `new` clears that choice.
 
 ## What it can look up
 
@@ -127,12 +127,13 @@ Files, all gitignored:
 | `.knownsphere_conversations.json` | Per-channel history |
 | `.knownsphere_memories.json` | Preferences and the on/off flag |
 | `.knownsphere_forum_state.json` | Forum activation time and renamed posts |
+| `.knownsphere_model_locks.json` | Model kept for each guild chat and forum post |
 
-The bot keeps these in a child process of the same binary (`knowsphere --memory-mcp`) and talks to it over stdio. Back up the files if you want to keep memory across machines. A missing file starts empty.
+Conversation history and memories live in a child process of the same binary (`knowsphere --memory-mcp`). Forum state and model locks are written in the working directory. Back up the files if you want to keep them across machines. A missing file starts empty.
 
 ## Forum channel
 
-Set `FORUM_TYPE_CHANNEL` to a forum's numeric id. On startup the bot checks that the channel exists and is a forum, then adds one `provider/model` tag for each endpoint that lists a forum model. A failed tag on another provider continues on the `openai` endpoint. Members open a post, pick a model tag, and continue in the thread. A post or reply can include text, images, and files. Posts created before the first successful start stay inactive. Changing the forum id starts a new activation time.
+Set `FORUM_TYPE_CHANNEL` to a forum's numeric id. On startup the bot checks that the channel exists and is a forum, then adds one `provider/model` tag for each endpoint that lists a forum model. Members open a post, pick a model tag, and continue on that model until Change model. A post or reply can include text, images, and files. Posts created before the first successful start stay inactive. Changing the forum id starts a new activation time.
 
 Prefix commands do not run inside an enrolled forum thread. Elsewhere, chat works as before.
 

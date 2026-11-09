@@ -3,5 +3,6 @@ endpoints.json
 .knownsphere_conversations.json
 .knownsphere_memories.json
 .knownsphere_forum_state.json
+.knownsphere_model_locks.json
 *.json.tmp
 target/

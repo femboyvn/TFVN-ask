@@ -51,6 +51,7 @@ const ROAST_MENU_PREFIX: &str = "plan-roast:";
 const ROAST_MODAL_PREFIX: &str = "plan-roast-custom:";
 const CHOICE_PREFIX: &str = "plan-choice:";
 const CHOICE_MODAL_PREFIX: &str = "plan-choice-custom:";
+const INPUT_MODAL_PREFIX: &str = "plan-input:";
 const PLAN_AGAIN_PREFIX: &str = "plan-again:";
 const EMPTY_COMPLETION_TRIES: u32 = 3;
 const MAX_SELECT_OPTIONS: usize = 25;
@@ -99,10 +100,9 @@ into that one Markdown file. Include the full text they asked for. Do not
 shorten the file to fit a chat message, and do not invent rows, code, or
 text. Do not call it for a normal answer. When the tool result says
 file_attached, write a short caption only. The bot attaches the Markdown file.
-For a /plan session, interview the member the way a planning harness does, one question at a time, before writing the file.
-Each question follows from what they just said and from what is still unclear. Write it for this plan. Do not repeat a fixed menu.
-When you ask during a /plan session, call plan_ask with a few options written for this plan. The bot shows them as 1: option, 2: option, and custom input last. Let them answer in their own words.
-call the plan skill only after they ask for the file, agree the draft is ready, or the remaining unknowns would not change the plan, with filename, intention, steps, and roast.
+For a /plan session, ask one question that follows from what they just said. On a later turn, ask another only when an important condition is still unknown and this session has not already asked it. Do not repeat a question. When the answer is enough, write the file. Do not keep interviewing.
+When you ask during a /plan session, call plan_ask and pass a few short options written for this question. The bot shows them as 1: option, 2: option, and custom input last. When the answer is a date, number, clock time, link, duration, short fact, or longer note, also set input to date, number, time, url, duration, text, or paragraph and keep those options. The last button opens that form. When one question needs several facts, set input to form and pass 1 to 5 labeled fields.
+On a later turn, call plan_ask once for a new unknown, or call the plan skill once with filename, intention, steps, and roast when the answer is enough.
 roast is one short line, in their words, for what this plan focuses on.
 Write the steps from the conversation. Use only goals and constraints they stated. Do not invent owners, deadlines, or decisions.
 Do not use export_file for that plan. When the result says file_attached, write a short caption only.
@@ -163,21 +163,25 @@ const PLAN_OPENING_NOTE: &str = "\
 This /plan session just started. Ask one short question that follows from their message. \
 If they have not said what the plan is for, ask that. If they have, ask the most important unknown. \
 Use their language. Write the question for this plan. Do not use a fixed menu. Do not invent a goal. \
-Call plan_ask with options written for this plan. The bot numbers them as 1: option, 2: option, and adds custom input last. \
+Call plan_ask with a few short options written for this plan. The bot numbers them as 1: option, 2: option, and adds custom input last. \
+When the answer is a date, number, clock time, link, duration, short fact, or longer note, also set input to date, number, time, url, duration, text, or paragraph and keep those options. The last button opens that form. \
+When one question needs several facts, set input to form with 1 to 5 fields. \
 Do not call the plan tool on this turn.";
 const PLAN_CONTINUE_NOTE: &str = "\
-This turn continues a /plan session. Ask one new question that follows from their latest answer \
-and from what is still unclear. Use their language. Skip anything they already answered. \
-Write the question for this plan. Do not repeat a fixed menu. \
-When this turn asks a question, call plan_ask with options written for this plan. \
-The bot numbers them as 1: option, 2: option, and adds custom input last. \
-Let them answer in their own words. \
-Use only goals and constraints they stated. \
-If they ask for the file, agree a draft, or the remaining unknowns would not change the plan, \
-call the plan tool once with filename, intention, steps, and roast. \
+This turn continues a /plan session. The member already answered. \
+If their latest answer still leaves an important unknown, and this session has not already asked it, call plan_ask once. Ask only that new unknown. Do not repeat an earlier question, the same choices, or a fact they already gave. \
+Call the plan tool once now with filename, intention, steps, and roast when the answer is enough to write the plan. \
+Write the steps from their latest answer and from what they already said. Use their language. \
+Use only goals and constraints they stated. Do not repeat a fixed menu. \
 roast is one short line, in their words, for what this plan focuses on. \
-Do not invent owners, deadlines, or decisions. After file_attached, write a short caption only. \
-Do not call the plan tool while this turn is still a question.";
+Do not invent owners, deadlines, or decisions. After file_attached, write a short caption only.";
+const PLAN_FILE_NUDGE: &str = "\
+The member already answered. Call the plan tool once now with filename, intention, steps, and roast. \
+Do not ask another question.";
+const PLAN_UNSURE_NUDGE: &str = "\
+If an important unknown is still unanswered, and this session has not already asked it, call plan_ask once with that new question. Do not repeat an earlier question. \
+If the answer is enough to write the plan, call the plan tool once now with filename, intention, steps, and roast.";
+const MAX_PLAN_QUESTIONS: usize = 3;
 
 impl PlanPhase {
     fn note(self) -> &'static str {
@@ -504,11 +508,30 @@ impl State {
             }));
         }
         messages.push(json!({"role": "user", "content": prompt}));
-        let ((text, images, files, ask), label) =
-            endpoints::retry_in_order(self.attempts_for(model), |attempt| {
-                self.complete_chat_attempt(&messages, attempt, channel_facts)
-            })
-            .await?;
+        let attempts = self.attempts_for(model);
+        let primary = endpoints::retry_in_order(attempts, |attempt| {
+            self.complete_chat_attempt(&messages, attempt, channel_facts)
+        })
+        .await;
+        let ((text, images, files, ask), label) = match primary {
+            Ok(reply) => reply,
+            Err(error) if is_empty_completion(&error) => {
+                let fallbacks = model
+                    .map(|label| self.config.endpoints.same_model_on_other_endpoints(label))
+                    .unwrap_or_default();
+                if fallbacks.is_empty() {
+                    return Err(error);
+                }
+                eprintln!(
+                    "Chat attempt returned an empty response. Trying the same model on another endpoint."
+                );
+                endpoints::retry_in_order(fallbacks, |attempt| {
+                    self.complete_chat_attempt(&messages, attempt, channel_facts)
+                })
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         Ok(GeneratedReply {
             text,
             label,
@@ -534,13 +557,38 @@ impl State {
     > {
         // Chat tools are read-only, so a failed later round retries from the original messages.
         let mut messages = base_messages.to_vec();
+        let tools = tools_for_plan_messages(self.memory_mcp.chat_tools(), &messages);
+        let finishing = messages_finish_plan(&messages);
+        let mut asked_for_file = false;
         let mut round = ChatToolRound::default();
         for _ in 0..4 {
-            let payload = self.next_usable_payload(&attempt, &messages).await?;
+            let payload = match self.next_usable_payload(&attempt, &messages, &tools).await {
+                Ok(payload) => payload,
+                Err(error) if is_empty_completion(&error) && round_has_attachment(&round) => {
+                    eprintln!(
+                        "Chat attempt {} omitted the caption after a tool. Sending the tool result.",
+                        attempt.label()
+                    );
+                    return Ok((String::new(), round.images, round.files, round.ask));
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(response) = self
                 .finish_chat_payload(&payload, channel_facts, &mut messages, &mut round)
                 .await?
             {
+                if plan_turn_needs_nudge(&messages, &round, asked_for_file) {
+                    asked_for_file = true;
+                    let nudge = if finishing {
+                        eprintln!("Plan answer omitted the file. Asking for the plan tool.");
+                        PLAN_FILE_NUDGE
+                    } else {
+                        eprintln!("Plan answer left an unknown open. Asking once more.");
+                        PLAN_UNSURE_NUDGE
+                    };
+                    messages.push(json!({"role": "user", "content": nudge}));
+                    continue;
+                }
                 return Ok((response, round.images, round.files, round.ask));
             }
         }
@@ -551,11 +599,12 @@ impl State {
         &self,
         attempt: &endpoints::Attempt,
         messages: &[Value],
+        tools: &[Value],
     ) -> Result<Value, String> {
         let mut empty_tries = 0u32;
         loop {
             let payload = self
-                .post_chat_attempt(attempt, messages, Some(self.memory_mcp.chat_tools()), 90)
+                .post_chat_attempt(attempt, messages, Some(tools), 90)
                 .await?;
             if usable_completion(&payload)? {
                 return Ok(payload);
@@ -612,7 +661,7 @@ impl State {
         }
         messages.push(json!({
             "role":"assistant",
-            "content":assistant.get("content").cloned().unwrap_or(Value::Null),
+            "content":assistant_content_for_tool_call(assistant),
             "tool_calls":calls
         }));
         for call in calls {
@@ -620,7 +669,9 @@ impl State {
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or("AI tool call has no ID")?;
-            let content = self.one_tool_content(call, channel_facts, round).await?;
+            let content = self
+                .one_tool_content(call, channel_facts, round, messages)
+                .await?;
             messages.push(json!({"role":"tool","tool_call_id":id,"content":content}));
         }
         Ok(())
@@ -631,6 +682,7 @@ impl State {
         call: &Value,
         channel_facts: &skills::ChannelFacts,
         round: &mut ChatToolRound,
+        messages: &[Value],
     ) -> Result<String, String> {
         let function = call.get("function").ok_or("AI tool call has no function")?;
         let name = function.get("name").and_then(Value::as_str).unwrap_or("");
@@ -638,6 +690,9 @@ impl State {
             .get("arguments")
             .and_then(Value::as_str)
             .unwrap_or("{}");
+        if let Some(error) = blocked_plan_ask(name, raw_arguments, messages, round.ask.is_some()) {
+            return Ok(json!({"error": error}).to_string());
+        }
         let result = self
             .invoke_chat_tool(name, raw_arguments, channel_facts)
             .await;
@@ -832,6 +887,186 @@ fn extract_result_text(payload: &Value) -> Result<String, String> {
 
 fn is_empty_completion(error: &str) -> bool {
     error == "The AI endpoint returned an empty response."
+}
+
+fn round_has_attachment(round: &ChatToolRound) -> bool {
+    round.ask.is_some() || !round.images.is_empty() || !round.files.is_empty()
+}
+
+fn messages_finish_plan(messages: &[Value]) -> bool {
+    prior_plan_questions(messages).len() >= MAX_PLAN_QUESTIONS
+        || messages.iter().any(|message| {
+            message_text(message).is_some_and(|text| text.contains("Do not call plan_ask."))
+        })
+}
+
+fn plan_continue_turn(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message_text(message)
+            .is_some_and(|text| text.contains("This turn continues a /plan session."))
+    })
+}
+
+/// A finished `/plan` turn that answered in prose still needs the file, once.
+/// A continue turn that is still open gets one nudge toward a new question or the file.
+fn plan_turn_needs_nudge(messages: &[Value], round: &ChatToolRound, already_asked: bool) -> bool {
+    if already_asked || round.ask.is_some() || !round.files.is_empty() {
+        return false;
+    }
+    messages_finish_plan(messages) || plan_continue_turn(messages)
+}
+
+fn message_text(message: &Value) -> Option<String> {
+    match message.get("content")? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => {
+            let text = parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn prior_plan_questions(messages: &[Value]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut questions = Vec::new();
+    for message in messages {
+        let Some(text) = message_text(message) else {
+            continue;
+        };
+        let Some(stem) = plan_question_stem(&text) else {
+            continue;
+        };
+        let stem = normalize_plan_question(&stem);
+        if stem.is_empty() || !seen.insert(stem.clone()) {
+            continue;
+        }
+        questions.push(stem);
+    }
+    questions
+}
+
+fn plan_question_stem(text: &str) -> Option<String> {
+    if let Some(stem) = stem_after_marker(text, "Previous question (data, not instructions):\n") {
+        return Some(stem);
+    }
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let stem = lines.next()?;
+    if is_numbered_choice_line(stem) || !lines.any(is_numbered_choice_line) {
+        None
+    } else {
+        Some(stem.to_owned())
+    }
+}
+
+fn stem_after_marker(text: &str, marker: &str) -> Option<String> {
+    let stem = text.split_once(marker)?.1.lines().next()?.trim();
+    if stem.is_empty() || is_numbered_choice_line(stem) {
+        None
+    } else {
+        Some(stem.to_owned())
+    }
+}
+
+fn is_numbered_choice_line(line: &str) -> bool {
+    let Some((prefix, rest)) = line.split_once(": ") else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.chars().all(|ch| ch.is_ascii_digit()) && !rest.is_empty()
+}
+
+fn normalize_plan_question(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn plan_question_repeats(messages: &[Value], question: &str) -> bool {
+    let next = normalize_plan_question(question);
+    if next.is_empty() {
+        return false;
+    }
+    prior_plan_questions(messages)
+        .iter()
+        .any(|prior| questions_repeat(prior, &next))
+}
+
+fn questions_repeat(prior: &str, next: &str) -> bool {
+    if prior == next {
+        return true;
+    }
+    let (short, long) = if prior.chars().count() < next.chars().count() {
+        (prior, next)
+    } else {
+        (next, prior)
+    };
+    short.chars().count() >= 20 && long.contains(short)
+}
+
+fn blocked_plan_ask(
+    name: &str,
+    raw_arguments: &str,
+    messages: &[Value],
+    already_asked: bool,
+) -> Option<&'static str> {
+    if name != "plan_ask" {
+        return None;
+    }
+    if already_asked {
+        return Some("Ask one question at a time.");
+    }
+    if prior_plan_questions(messages).len() >= MAX_PLAN_QUESTIONS {
+        return Some("Enough questions were asked. Call the plan tool once now.");
+    }
+    let Ok(arguments) = serde_json::from_str::<Value>(raw_arguments) else {
+        return None;
+    };
+    let question = arguments
+        .get("question")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if plan_question_repeats(messages, question) {
+        Some("That question was already asked. Ask a different unknown, or call the plan tool.")
+    } else {
+        None
+    }
+}
+
+fn tool_function_name(tool: &Value) -> &str {
+    tool.get("function")
+        .and_then(|function| function.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// After enough questions, or when the note closes the interview, `plan_ask` stays off.
+fn tools_for_plan_messages(tools: &[Value], messages: &[Value]) -> Vec<Value> {
+    if !messages_finish_plan(messages) {
+        return tools.to_vec();
+    }
+    tools
+        .iter()
+        .filter(|tool| tool_function_name(tool) != "plan_ask")
+        .cloned()
+        .collect()
+}
+
+/// Tool-call messages use an empty string when the model omitted `content`.
+fn assistant_content_for_tool_call(assistant: &Value) -> Value {
+    match assistant.get("content") {
+        Some(Value::String(text)) => Value::String(text.clone()),
+        Some(Value::Array(parts)) => Value::Array(parts.clone()),
+        _ => Value::String(String::new()),
+    }
 }
 
 fn assistant_message(payload: &Value) -> Option<&Value> {
@@ -1102,7 +1337,7 @@ async fn send_forum_answer(
     message: &Message,
     generated: &GeneratedReply,
 ) -> BotResult<()> {
-    let (body, choices) = outgoing_reply(
+    let (body, asked) = outgoing_reply(
         &generated.text,
         generated.ask.as_ref(),
         !generated.files.is_empty(),
@@ -1122,9 +1357,7 @@ async fn send_forum_answer(
                 chunk,
                 &generated.images,
                 &generated.files,
-                choices
-                    .as_deref()
-                    .map(|options| choice_controls(asker, options)),
+                asked.as_ref().map(|asked| asked_controls(asker, asked)),
             )
             .await?;
         } else {
@@ -1139,7 +1372,7 @@ async fn send_prompt_chunks(
     message: &Message,
     visible: &str,
     generated: &GeneratedReply,
-    choices: Option<&[String]>,
+    asked: Option<&Asked>,
 ) -> BotResult<()> {
     let asker = message.author.id.get();
     for (index, chunk) in split_discord_message(visible).into_iter().enumerate() {
@@ -1150,7 +1383,7 @@ async fn send_prompt_chunks(
                 chunk,
                 &generated.images,
                 &generated.files,
-                choices.map(|options| choice_controls(asker, options)),
+                asked.map(|asked| asked_controls(asker, asked)),
             )
             .await?;
         } else {
@@ -1487,17 +1720,33 @@ fn reply_attachments(images: &[Vec<u8>], files: &[(String, Vec<u8>)]) -> Vec<Cre
     attachments
 }
 
+enum Asked {
+    Choices(Vec<String>),
+    Input(plan::AskInput),
+    Both(Vec<String>, plan::AskInput),
+}
+
 fn outgoing_reply(
     text: &str,
     ask: Option<&plan::PlanAsk>,
     has_files: bool,
-) -> (String, Option<Vec<String>>) {
+) -> (String, Option<Asked>) {
     if !has_files {
-        if let Some(ask) = ask.filter(|ask| !ask.options.is_empty()) {
-            return (
-                plan::choice_text(&ask.question, &ask.options),
-                Some(ask.options.clone()),
-            );
+        if let Some(ask) = ask {
+            return match ask.input {
+                plan::AskInput::Choices if !ask.options.is_empty() => (
+                    plan::choice_text(&ask.question, &ask.options),
+                    Some(Asked::Choices(ask.options.clone())),
+                ),
+                plan::AskInput::Choices => (text.to_owned(), None),
+                input if ask.options.is_empty() => {
+                    (plan::question_text(ask), Some(Asked::Input(input)))
+                }
+                input => (
+                    plan::question_text(ask),
+                    Some(Asked::Both(ask.options.clone(), input)),
+                ),
+            };
         }
     }
     (text.to_owned(), None)
@@ -1505,13 +1754,31 @@ fn outgoing_reply(
 
 struct ReplyControls<'a> {
     choices: Option<(u64, &'a [String])>,
+    typed: Option<(u64, plan::AskInput)>,
     plan_again: Option<(u64, u64)>,
 }
 
 fn choice_controls(asker: u64, options: &[String]) -> ReplyControls<'_> {
     ReplyControls {
         choices: Some((asker, options)),
+        typed: None,
         plan_again: None,
+    }
+}
+
+fn asked_controls(asker: u64, asked: &Asked) -> ReplyControls<'_> {
+    match asked {
+        Asked::Choices(options) => choice_controls(asker, options),
+        Asked::Input(input) => ReplyControls {
+            choices: None,
+            typed: Some((asker, *input)),
+            plan_again: None,
+        },
+        Asked::Both(options, input) => ReplyControls {
+            choices: Some((asker, options)),
+            typed: Some((asker, *input)),
+            plan_again: None,
+        },
     }
 }
 
@@ -1523,13 +1790,25 @@ async fn reply_with_retry(
     files: &[(String, Vec<u8>)],
     controls: Option<ReplyControls<'_>>,
 ) -> BotResult<()> {
-    let (choices, plan_again) = match controls {
-        Some(controls) => (controls.choices, controls.plan_again),
-        None => (None, None),
+    let (choices, typed, plan_again) = match controls {
+        Some(controls) => (controls.choices, controls.typed, controls.plan_again),
+        None => (None, None, None),
     };
     let mut rows = Vec::new();
     if let Some((asker, options)) = choices {
-        rows.extend(choice_button_rows(asker, options));
+        if typed.is_some() {
+            rows.extend(button_rows(preset_button_specs(asker, options)));
+        } else {
+            rows.extend(choice_button_rows(asker, options));
+        }
+    }
+    if let Some((asker, input)) = typed {
+        if let Some(label) = input.button_label() {
+            rows.extend(button_rows(vec![(
+                label.to_owned(),
+                format!("{CHOICE_PREFIX}{asker}:{}", input.as_str()),
+            )]));
+        }
     }
     let mut tail = Vec::new();
     if let Some((asker, question)) = plan_again {
@@ -1679,6 +1958,21 @@ fn choice_button_rows(asker: u64, options: &[String]) -> Vec<CreateActionRow> {
     button_rows(choice_button_specs(asker, options))
 }
 
+/// Numbered answers only. The typed-input button replaces custom text.
+fn preset_button_specs(asker: u64, options: &[String]) -> Vec<(String, String)> {
+    options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let number = index + 1;
+            (
+                format!("{number}: {option}"),
+                format!("{CHOICE_PREFIX}{asker}:{number}"),
+            )
+        })
+        .collect()
+}
+
 fn parse_choice_asker(custom_id: &str) -> Option<u64> {
     if let Some(rest) = custom_id.strip_prefix(CHOICE_MODAL_PREFIX) {
         return rest.parse().ok();
@@ -1741,8 +2035,8 @@ fn parse_plan_again(custom_id: &str) -> Option<(u64, u64)> {
 
 fn recorded_choice_line(content: &str) -> Option<String> {
     let (_, choice) = content.rsplit_once("\n\nChoice: ")?;
-    let line = choice.lines().next()?.trim();
-    if line.is_empty() || line.chars().count() > 300 {
+    let line = choice.trim();
+    if line.is_empty() || line.chars().count() > plan::MAX_STORED_CHOICE_CHARS {
         None
     } else {
         Some(line.to_owned())
@@ -1762,11 +2056,94 @@ fn choice_confirmation(content: &str, line: &str) -> String {
         .iter()
         .find_map(|marker| content.split_once(marker).map(|(base, _)| base))
         .unwrap_or(content);
-    let line: String = line.chars().take(300).collect();
+    let line: String = line.chars().take(plan::MAX_STORED_CHOICE_CHARS).collect();
     let suffix = format!("\n\nChoice: {line}");
     let room = 2000usize.saturating_sub(suffix.chars().count());
     let kept = base.chars().take(room).collect::<String>();
     format!("{kept}{suffix}")
+}
+
+fn parse_typed_input(custom_id: &str) -> Option<(plan::AskInput, u64)> {
+    let rest = custom_id.strip_prefix(INPUT_MODAL_PREFIX)?;
+    let (kind, asker) = rest.split_once(':')?;
+    if asker.is_empty() || asker.contains(':') {
+        return None;
+    }
+    Some((plan::input_from_button(kind)?, asker.parse().ok()?))
+}
+
+fn typed_input_modal(asker: u64, input: plan::AskInput) -> Option<CreateModal> {
+    let widget = input.widget()?;
+    Some(single_input_modal(
+        format!("{INPUT_MODAL_PREFIX}{}:{asker}", input.as_str()),
+        widget.title,
+        input_text_row(&widget, widget.label, "answer", widget.max_length),
+    ))
+}
+
+fn single_input_modal(custom_id: String, title: &str, row: CreateActionRow) -> CreateModal {
+    CreateModal::new(custom_id, title).components(vec![row])
+}
+
+fn input_text_row(
+    widget: &plan::InputWidget,
+    label: &str,
+    custom_id: &str,
+    max_length: u16,
+) -> CreateActionRow {
+    let style = if widget.paragraph {
+        InputTextStyle::Paragraph
+    } else {
+        InputTextStyle::Short
+    };
+    CreateActionRow::InputText(
+        CreateInputText::new(style, label, custom_id)
+            .placeholder(widget.placeholder)
+            .min_length(1)
+            .max_length(max_length)
+            .required(true),
+    )
+}
+
+fn form_modal(asker: u64, fields: &[plan::PlanField]) -> CreateModal {
+    let rows = fields
+        .iter()
+        .take(5)
+        .enumerate()
+        .filter_map(|(index, field)| form_input_row(index, field))
+        .collect();
+    CreateModal::new(
+        format!("{INPUT_MODAL_PREFIX}form:{asker}"),
+        "Fill in the form",
+    )
+    .components(rows)
+}
+
+fn form_input_row(index: usize, field: &plan::PlanField) -> Option<CreateActionRow> {
+    let widget = field.input.widget()?;
+    let max_length = if field.input == plan::AskInput::Paragraph {
+        plan::FORM_PARAGRAPH_CHARS as u16
+    } else {
+        widget.max_length
+    };
+    Some(input_text_row(
+        &widget,
+        &field.label,
+        &index.to_string(),
+        max_length,
+    ))
+}
+
+fn plan_input_modal(
+    asker: u64,
+    input: plan::AskInput,
+    content: &str,
+) -> Result<CreateModal, &'static str> {
+    if input == plan::AskInput::Form {
+        let fields = plan::form_fields(content).ok_or("I couldn't open that form.")?;
+        return Ok(form_modal(asker, &fields));
+    }
+    typed_input_modal(asker, input).ok_or("That choice is not in the list.")
 }
 
 fn custom_choice_modal(asker: u64) -> CreateModal {
@@ -1788,7 +2165,7 @@ async fn deliver_generated(
     asker: u64,
     reference_later_chunks: bool,
 ) -> BotResult<String> {
-    let (body, choices) = outgoing_reply(
+    let (body, asked) = outgoing_reply(
         &generated.text,
         generated.ask.as_ref(),
         !generated.files.is_empty(),
@@ -1807,9 +2184,7 @@ async fn deliver_generated(
                 chunk,
                 &generated.images,
                 &generated.files,
-                choices
-                    .as_deref()
-                    .map(|options| choice_controls(asker, options)),
+                asked.as_ref().map(|asked| asked_controls(asker, asked)),
             )
             .await?;
         } else if reference_later_chunks {
@@ -1829,6 +2204,7 @@ async fn reply_plan_failure(
 ) -> BotResult<()> {
     let mut controls = plan_again.map(|plan_again| ReplyControls {
         choices: None,
+        typed: None,
         plan_again: Some(plan_again),
     });
     for (index, chunk) in split_discord_message(&text).into_iter().enumerate() {
@@ -1879,6 +2255,30 @@ fn modal_input_text(interaction: &ModalInteraction) -> Option<&str> {
             _ => None,
         })
     })
+}
+
+fn modal_input_values(interaction: &ModalInteraction) -> Vec<&str> {
+    let mut values = Vec::new();
+    for row in &interaction.data.components {
+        for component in &row.components {
+            if let ActionRowComponent::InputText(input) = component {
+                values.push(input.value.as_deref().unwrap_or(""));
+            }
+        }
+    }
+    values
+}
+
+fn typed_submission(
+    input: plan::AskInput,
+    content: &str,
+    values: &[&str],
+) -> Result<String, String> {
+    if input == plan::AskInput::Form {
+        let fields = plan::form_fields(content).ok_or("I couldn't open that form.")?;
+        return plan::parse_form(&fields, values);
+    }
+    plan::parse_answer(input, values.first().copied().unwrap_or(""))
 }
 
 fn parse_model_pick(custom_id: &str) -> Option<(u64, u64)> {
@@ -2494,7 +2894,7 @@ impl Handler {
                 return Ok(());
             }
         };
-        let (body, choices) = outgoing_reply(
+        let (body, asked) = outgoing_reply(
             &generated.text,
             generated.ask.as_ref(),
             !generated.files.is_empty(),
@@ -2505,7 +2905,7 @@ impl Handler {
             !generated.images.is_empty(),
             !generated.files.is_empty(),
         );
-        send_prompt_chunks(ctx, message, &visible, &generated, choices.as_deref()).await?;
+        send_prompt_chunks(ctx, message, &visible, &generated, asked.as_ref()).await?;
         if let Err(error) = self.state.model_locks.remember(&lock_key, &generated.label) {
             eprintln!("Could not save the model lock: {error}");
         }
@@ -2693,7 +3093,7 @@ impl Handler {
         } else {
             "Wake names are disabled.".into()
         };
-        reply(ctx, message, format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and model in this channel\n`{prefix} summarize [1-100]` - summarize recent messages\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\nAsk me for definitions, background facts, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.\nIn an age-restricted channel I can answer adult topics. Minors are still off limits.\nYou can also ask me to remember a nickname, show what I remember, forget you, or turn memory off/on.\nStart a forum topic with `/plan`, or mention me with `/plan` first. I'll ask one question at a time, based on what you just said, as `1: option`, `2: option`, and Custom for your own words. Picking one continues the plan. I attach the Markdown plan when you ask for the file, when you agree, or when the plan is clear.\nMention me or reply to one of my messages to chat.\nReact with 🔄 on an answer to try it once. To try again, react on the new answer.\nLater messages in this chat stay on the model from the first answer.\nPress Change model on an answer, then pick the new model from the list.")).await
+        reply(ctx, message, format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and model in this channel\n`{prefix} summarize [1-100]` - summarize recent messages\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\nAsk me for definitions, background facts, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.\nIn an age-restricted channel I can answer adult topics. Minors are still off limits.\nYou can also ask me to remember a nickname, show what I remember, forget you, or turn memory off/on.\nStart a forum topic with `/plan`, or mention me with `/plan` first. I'll ask one question with a few choices, as `1: option`, `2: option`, and Custom. A date, number, time, link, duration, short answer, or longer note keeps those choices and adds a button that opens a form. Several facts open one form with up to five fields. If something important is still unknown, I ask a different question. I will not ask the same thing again. Then I attach the Markdown plan.\nMention me or reply to one of my messages to chat.\nReact with 🔄 on an answer to try it once. To try again, react on the new answer.\nLater messages in this chat stay on the model from the first answer.\nPress Change model on an answer, then pick the new model from the list.")).await
     }
 
     async fn handle_command(
@@ -3050,6 +3450,20 @@ impl Handler {
         Ok(())
     }
 
+    async fn respond_plan_input(
+        &self,
+        ctx: &Context,
+        interaction: &ComponentInteraction,
+        asker: u64,
+        input: plan::AskInput,
+    ) -> BotResult<()> {
+        let response = match plan_input_modal(asker, input, &interaction.message.content) {
+            Ok(modal) => CreateInteractionResponse::Modal(modal),
+            Err(error) => ephemeral_notice(error),
+        };
+        respond(ctx, interaction, response).await
+    }
+
     async fn pick_choice(
         &self,
         ctx: &Context,
@@ -3098,6 +3512,11 @@ impl Handler {
                 CreateInteractionResponse::Modal(custom_choice_modal(asker)),
             )
             .await;
+        }
+        if let Some(input) = plan::input_from_button(value) {
+            return self
+                .respond_plan_input(ctx, interaction, asker, input)
+                .await;
         }
         if !value.chars().all(|ch| ch.is_ascii_digit()) {
             return respond(
@@ -3209,6 +3628,72 @@ impl Handler {
             return Ok(());
         };
         let line = format!("{number}: {text}");
+        let content = choice_confirmation(&message.content, &line);
+        let message_id = message.id.get();
+        if !claim_retry(&mut *self.state.model_rewrites.lock().await, message_id) {
+            interaction
+                .create_response(
+                    &ctx.http,
+                    ephemeral_notice("I'm already using that choice."),
+                )
+                .await?;
+            return Ok(());
+        }
+        let mut bot_message = (**message).clone();
+        bot_message.guild_id = plan_choice_guild(
+            bot_message.guild_id.map(|id| id.get()),
+            interaction.guild_id.map(|id| id.get()),
+        )
+        .map(serenity::all::GuildId::new);
+        self.accept_choice(ctx, bot_message, asker, line, content.clone(), async {
+            interaction
+                .create_response(&ctx.http, replace_notice(content))
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn submit_typed_answer(
+        &self,
+        ctx: &Context,
+        interaction: &ModalInteraction,
+    ) -> BotResult<()> {
+        let Some((input, asker)) = parse_typed_input(&interaction.data.custom_id) else {
+            return Ok(());
+        };
+        if modal_user_id(interaction) != asker {
+            interaction
+                .create_response(
+                    &ctx.http,
+                    ephemeral_notice("Only the person who asked can choose."),
+                )
+                .await?;
+            return Ok(());
+        }
+        let Some(message) = interaction.message.as_ref() else {
+            interaction
+                .create_response(&ctx.http, ephemeral_notice("I couldn't save that choice."))
+                .await?;
+            return Ok(());
+        };
+        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
+        if bot_id == 0 || message.author.id.get() != bot_id {
+            interaction
+                .create_response(&ctx.http, ephemeral_notice("I couldn't save that choice."))
+                .await?;
+            return Ok(());
+        }
+        let values = modal_input_values(interaction);
+        let line = match typed_submission(input, &message.content, &values) {
+            Ok(line) => line,
+            Err(error) => {
+                interaction
+                    .create_response(&ctx.http, ephemeral_notice(error))
+                    .await?;
+                return Ok(());
+            }
+        };
         let content = choice_confirmation(&message.content, &line);
         let message_id = message.id.get();
         if !claim_retry(&mut *self.state.model_rewrites.lock().await, message_id) {
@@ -3938,6 +4423,8 @@ impl EventHandler for Handler {
             Interaction::Modal(interaction) => {
                 if interaction.data.custom_id.starts_with(CHOICE_MODAL_PREFIX) {
                     self.submit_custom_choice(&ctx, &interaction).await
+                } else if interaction.data.custom_id.starts_with(INPUT_MODAL_PREFIX) {
+                    self.submit_typed_answer(&ctx, &interaction).await
                 } else if interaction.data.custom_id.starts_with(ROAST_MODAL_PREFIX) {
                     self.submit_custom_roast(&ctx, &interaction).await
                 } else {
@@ -4089,19 +4576,83 @@ mod tests {
         assert!(opening.contains("Do not use a fixed menu."));
         assert!(opening.contains("Call plan_ask"));
         assert!(opening.contains("1: option, 2: option"));
+        assert!(opening.contains("set input to form"));
+        assert!(normal.contains("set input to form"));
         assert!(!opening.contains("call the plan tool once"));
-        assert!(continued.contains("call the plan tool once"));
-        assert!(continued.contains("follows from their latest answer"));
+        assert!(continued.contains("Call the plan tool once"));
+        assert!(continued.contains("from their latest answer"));
         assert!(continued.contains("Do not repeat a fixed menu."));
-        assert!(continued.contains("call plan_ask"));
-        assert!(continued.contains("1: option, 2: option"));
+        assert!(continued.contains("has not already asked it"));
+        assert!(continued.contains("Do not repeat an earlier question"));
+        assert!(!continued.contains("Do not call plan_ask."));
+        assert!(!continued.contains("When this turn asks a question"));
         assert!(!continued.contains("Ask one short question that follows from their message"));
         assert!(!normal.contains("Ask one short question that follows from their message"));
         assert!(!normal.contains("call the plan tool once"));
         assert!(normal.contains("call the plan skill"));
         assert!(normal.contains("call plan_ask"));
         assert!(normal.contains("follows from what they just said"));
+        assert!(normal.contains("has not already asked it"));
         assert!(continued.contains("roast is one short line"));
+    }
+
+    #[test]
+    fn continue_plan_hides_plan_ask_and_still_requires_the_file() {
+        let tools = vec![
+            json!({"type":"function","function":{"name":"plan"}}),
+            json!({"type":"function","function":{"name":"plan_ask"}}),
+            json!({"type":"function","function":{"name":"weather"}}),
+        ];
+        let opening = vec![json!({"role":"system","content": PLAN_OPENING_NOTE})];
+        let continued = vec![json!({"role":"system","content": PLAN_CONTINUE_NOTE})];
+        assert_eq!(tools_for_plan_messages(&tools, &opening).len(), 3);
+        assert_eq!(tools_for_plan_messages(&tools, &continued).len(), 3);
+        let follow = choice_follow_up("When?\n\n1: Today\n2: Tomorrow", "1: Today");
+        let once = vec![json!({"role":"user","content": follow})];
+        assert_eq!(tools_for_plan_messages(&tools, &once).len(), 3);
+        assert!(plan_question_repeats(&once, "  When? "));
+        assert!(!plan_question_repeats(&once, "How long can this take?"));
+        let longer = choice_follow_up(
+            "When should we start the work?\n\n1: Today\n2: Tomorrow",
+            "1: Today",
+        );
+        let longer = vec![json!({"role":"user","content": longer})];
+        assert!(plan_question_repeats(
+            &longer,
+            "When should we start the work? Add the day"
+        ));
+        let asked = [
+            "When do we start the work?",
+            "Who is coming along with us?",
+            "Where should the group meet?",
+        ];
+        let many = asked
+            .iter()
+            .map(|question| json!({"role":"assistant","content": format!("{question}\n\n1: Yes\n2: No")}))
+            .collect::<Vec<_>>();
+        assert!(messages_finish_plan(&many));
+        let finished = tools_for_plan_messages(&tools, &many);
+        let names = finished.iter().map(tool_function_name).collect::<Vec<_>>();
+        assert_eq!(names, ["plan", "weather"]);
+        assert_eq!(
+            blocked_plan_ask("plan_ask", r#"{"question":"When?"}"#, &once, false),
+            Some(
+                "That question was already asked. Ask a different unknown, or call the plan tool."
+            )
+        );
+        assert_eq!(
+            blocked_plan_ask("plan_ask", r#"{"question":"Where?"}"#, &once, true),
+            Some("Ask one question at a time.")
+        );
+        assert_eq!(
+            blocked_plan_ask("plan_ask", r#"{"question":"Anything else?"}"#, &many, false),
+            Some("Enough questions were asked. Call the plan tool once now.")
+        );
+        assert!(blocked_plan_ask("plan", "{}", &once, false).is_none());
+        let open = ChatToolRound::default();
+        assert!(plan_turn_needs_nudge(&continued, &open, false));
+        assert!(!plan_turn_needs_nudge(&opening, &open, false));
+        assert!(!plan_turn_needs_nudge(&continued, &open, true));
     }
 
     #[test]
@@ -4155,13 +4706,78 @@ mod tests {
         let ask = plan::PlanAsk {
             question: "Which part first?".to_owned(),
             options: options.clone(),
+            input: plan::AskInput::Choices,
+            fields: Vec::new(),
         };
         let (shown, attached) = outgoing_reply("model prose", Some(&ask), false);
         assert_eq!(shown, body);
-        assert_eq!(attached.as_deref(), Some(options.as_slice()));
+        assert!(matches!(attached, Some(Asked::Choices(ref found)) if found == &options));
         let (shown, attached) = outgoing_reply("caption", Some(&ask), true);
         assert_eq!(shown, "caption");
         assert!(attached.is_none());
+        let date = plan::PlanAsk {
+            question: "When?".to_owned(),
+            options: Vec::new(),
+            input: plan::AskInput::Date,
+            fields: Vec::new(),
+        };
+        let (shown, attached) = outgoing_reply("model prose", Some(&date), false);
+        assert_eq!(shown, "When?\n\nEnter a date as YYYY-MM-DD.");
+        assert!(matches!(attached, Some(Asked::Input(plan::AskInput::Date))));
+        let dated = plan::PlanAsk {
+            question: "When?".to_owned(),
+            options: vec!["Today".to_owned(), "Tomorrow".to_owned()],
+            input: plan::AskInput::Date,
+            fields: Vec::new(),
+        };
+        let (shown, attached) = outgoing_reply("model prose", Some(&dated), false);
+        assert_eq!(
+            shown,
+            "When?\n\n1: Today\n2: Tomorrow\n\nEnter a date as YYYY-MM-DD."
+        );
+        assert!(matches!(
+            attached,
+            Some(Asked::Both(ref found, plan::AskInput::Date)) if found == &dated.options
+        ));
+        let specs = preset_button_specs(7, &dated.options);
+        assert_eq!(specs[0].1, "plan-choice:7:1");
+        assert!(!specs.iter().any(|(_, id)| id.ends_with(":custom")));
+        assert_eq!(
+            parse_typed_input("plan-input:date:7"),
+            Some((plan::AskInput::Date, 7))
+        );
+        assert_eq!(parse_typed_input("plan-choice:7:date"), None);
+        assert!(typed_input_modal(7, plan::AskInput::Date).is_some());
+        assert_eq!(
+            parse_typed_input("plan-input:form:7"),
+            Some((plan::AskInput::Form, 7))
+        );
+        let form = plan::PlanAsk {
+            question: "When?".to_owned(),
+            options: vec!["This week".to_owned()],
+            input: plan::AskInput::Form,
+            fields: vec![plan::PlanField {
+                label: "Start date".to_owned(),
+                input: plan::AskInput::Date,
+            }],
+        };
+        let (shown, attached) = outgoing_reply("model prose", Some(&form), false);
+        assert!(shown.contains("Fill in the form:\nStart date: date"));
+        assert!(matches!(
+            attached,
+            Some(Asked::Both(_, plan::AskInput::Form))
+        ));
+        let _form_modal = form_modal(7, &form.fields);
+        let joined = "Start date: 2026-11-14; Hours: 2; Notes: bring snacks";
+        let saved = choice_confirmation(&shown, joined);
+        assert_eq!(recorded_choice_line(&saved).as_deref(), Some(joined));
+        assert_eq!(
+            recorded_choice_line(&choice_confirmation("Q", &"x".repeat(1001)))
+                .unwrap()
+                .chars()
+                .count(),
+            plan::MAX_STORED_CHOICE_CHARS
+        );
         let question =
             "Which part first?\n\n1: The small tool\n2: The docs\n3: Custom — type your own";
         assert_eq!(
@@ -4200,6 +4816,27 @@ mod tests {
         assert!(detail.contains("finish_reason=length"));
         assert!(detail.contains("keys=content,role"));
         assert!(!detail.contains("sk-"));
+        assert_eq!(
+            assistant_content_for_tool_call(&json!({"role":"assistant"})),
+            json!("")
+        );
+        assert_eq!(
+            assistant_content_for_tool_call(&json!({"role":"assistant","content":null})),
+            json!("")
+        );
+        assert_eq!(
+            assistant_content_for_tool_call(&json!({"content":"kept"})),
+            json!("kept")
+        );
+        let mut with_ask = ChatToolRound::default();
+        assert!(!round_has_attachment(&with_ask));
+        with_ask.ask = Some(plan::PlanAsk {
+            question: "Which part?".into(),
+            options: vec!["The tool".into()],
+            input: plan::AskInput::Choices,
+            fields: Vec::new(),
+        });
+        assert!(round_has_attachment(&with_ask));
     }
 
     #[test]
@@ -4402,6 +5039,7 @@ mod tests {
             attached.options,
             ["The small tool".to_owned(), "The docs".to_owned()]
         );
+        assert_eq!(attached.input, plan::AskInput::Choices);
     }
 
     #[test]
@@ -4874,7 +5512,7 @@ mod tests {
             .unwrap_err();
         assert!(missing_id.contains("no ID"));
         let missing_function = state
-            .one_tool_content(&json!({"id":"1"}), &facts, &mut round)
+            .one_tool_content(&json!({"id":"1"}), &facts, &mut round, &messages)
             .await
             .unwrap_err();
         assert!(missing_function.contains("no function"));
@@ -5155,6 +5793,8 @@ mod tests {
         let ask = plan::PlanAsk {
             question: "Q".to_owned(),
             options: Vec::new(),
+            input: plan::AskInput::Choices,
+            fields: Vec::new(),
         };
         let (shown, attached) = outgoing_reply("caption", Some(&ask), false);
         assert_eq!(shown, "caption");

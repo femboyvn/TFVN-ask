@@ -127,6 +127,31 @@ impl EndpointSet {
         Ok(endpoint.attempt(configured))
     }
 
+    /// The same model on every other endpoint that lists it.
+    /// A locked chat uses this only after that pair returns an empty completion.
+    pub fn same_model_on_other_endpoints(&self, label: &str) -> Vec<Attempt> {
+        let Some((provider, model)) = label.split_once('/') else {
+            return Vec::new();
+        };
+        if provider.is_empty() || model.is_empty() || model.contains('/') {
+            return Vec::new();
+        }
+        let mut attempts = Vec::new();
+        for endpoint in &self.endpoints {
+            if endpoint.name.eq_ignore_ascii_case(provider) {
+                continue;
+            }
+            if let Some(configured) = endpoint
+                .models
+                .iter()
+                .find(|candidate| candidate.eq_ignore_ascii_case(model))
+            {
+                attempts.push(endpoint.attempt(configured));
+            }
+        }
+        attempts
+    }
+
     pub fn describe(&self) -> String {
         self.attempts(&self.default_model)
             .iter()
@@ -1569,6 +1594,18 @@ mod tests {
         let set = sample_set();
         let attempt = set.pinned_attempt("backup/claude-opus-5-5").unwrap();
         assert_eq!(attempt.label(), "backup/claude-opus-5-5");
+        let labels: Vec<_> = set
+            .same_model_on_other_endpoints("primary/claude-opus-5-5")
+            .iter()
+            .map(Attempt::label)
+            .collect();
+        assert_eq!(labels, ["backup/claude-opus-5-5"]);
+        assert!(set
+            .same_model_on_other_endpoints("backup/llama-backup")
+            .is_empty());
+        assert!(set
+            .same_model_on_other_endpoints("claude-opus-5-5")
+            .is_empty());
         assert!(set.pinned_attempt("claude-opus-5-5").is_err());
         assert!(set.pinned_attempt("missing/claude-opus-5-5").is_err());
         assert!(set.pinned_attempt("backup/missing").is_err());

@@ -101,7 +101,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name":"plan",
-            "description":"Attach one Markdown plan during a /plan session, only after the member asks for the file, agrees the draft is ready, or the remaining unknowns would not change the plan. Questions before that are dynamic: one question that follows from their latest answer. Do not call it on the opening /plan message, on a turn that is still a question, for a normal answer, or to invent a goal. filename is the download name, 1 to 60 characters, using letters, digits, spaces, and . _ -. intention is their stated goal. roast is one short line, in their words, for what this plan focuses on, at most 300 characters. steps are the practical steps in their language, using only goals and constraints they stated. Do not invent owners, deadlines, or decisions. When the result says file_attached, write a short caption only. The bot attaches the Markdown file.",
+            "description":"Attach one Markdown plan once the member's answers are enough to write it. Do not call it on the opening /plan message, while an important unknown is still unanswered, for a normal answer, or to invent a goal. filename is the download name, 1 to 60 characters, using letters, digits, spaces, and . _ -. intention is their stated goal. roast is one short line, in their words, for what this plan focuses on, at most 300 characters. steps are the practical steps in their language, using only goals and constraints they stated. Do not invent owners, deadlines, or decisions. When the result says file_attached, write a short caption only. The bot attaches the Markdown file.",
             "inputSchema":{"type":"object","properties":{
                 "filename":{"type":"string","minLength":1,"maxLength":60,"description":"Download name. The bot uses a .md suffix."},
                 "intention":{"type":"string","minLength":1,"description":"What the member said they want the plan to achieve."},
@@ -111,11 +111,16 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name":"plan_ask",
-            "description":"Ask the member to pick during a /plan session. question is one short question written for this plan. options is 1 to 8 short choices written for this plan, without numbers and without a custom choice. The bot numbers them as 1: option, 2: option, and adds custom input last. Do not call it for a normal chat, on a turn that writes the plan file, or to invent a goal.",
+            "description":"Ask the member one question during a /plan session. question is one short question written for this plan. options is 1 to 8 short choices written for this plan, without numbers and without a custom choice. Pass them for every question. The bot numbers them as 1: option, 2: option, and adds custom input last. input is choices, date, number, time, text, paragraph, url, duration, or form. For one free answer, keep the options and the last button opens that form. For several facts, set input to form and pass fields, 1 to 5 objects with label and input. A field input is date, number, time, text, paragraph, url, or duration. On a later turn, call it only for an important unknown that was not already asked. Do not repeat a question. When the answer is enough, call plan instead. Do not call it for a normal chat or to invent a goal.",
             "inputSchema":{"type":"object","properties":{
                 "question":{"type":"string","minLength":1,"maxLength":300,"description":"The question for this plan."},
-                "options":{"type":"array","minItems":1,"maxItems":8,"description":"Choices written for this plan.","items":{"type":"string","minLength":1,"maxLength":75}}
-            },"required":["question","options"],"additionalProperties":false}
+                "input":{"type":"string","enum":["choices","date","number","time","text","paragraph","url","duration","form"],"description":"How a free answer is entered. choices uses custom text. A single input opens that form after the numbered options. form collects 1 to 5 labeled fields."},
+                "options":{"type":"array","minItems":1,"maxItems":8,"description":"Short choices written for this question. The bot numbers them.","items":{"type":"string","minLength":1,"maxLength":75}},
+                "fields":{"type":"array","minItems":1,"maxItems":5,"description":"Labeled inputs for a form. Use only when input is form.","items":{"type":"object","properties":{
+                    "label":{"type":"string","minLength":1,"maxLength":45,"description":"Field name shown on the form."},
+                    "input":{"type":"string","enum":["date","number","time","text","paragraph","url","duration"],"description":"How this field is entered."}
+                },"required":["label","input"],"additionalProperties":false}}
+            },"required":["question"],"additionalProperties":false}
         }),
         json!({
             "name":"channel_context",
@@ -327,7 +332,7 @@ fn call_plan_ask(arguments: &Value) -> Result<Value, String> {
         .ok_or("Plan ask arguments must be an object")?;
     if object
         .keys()
-        .any(|key| !matches!(key.as_str(), "question" | "options"))
+        .any(|key| !matches!(key.as_str(), "question" | "options" | "input" | "fields"))
     {
         return Err("Unknown plan ask argument".into());
     }

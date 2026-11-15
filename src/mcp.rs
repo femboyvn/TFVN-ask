@@ -694,7 +694,43 @@ mod tests {
         );
         assert_eq!(
             plan_ask["function"]["parameters"]["required"],
-            json!(["question", "options"])
+            json!(["question"])
+        );
+        assert_eq!(
+            plan_ask["function"]["parameters"]["properties"]["input"]["enum"],
+            json!([
+                "choices",
+                "date",
+                "number",
+                "time",
+                "text",
+                "paragraph",
+                "url",
+                "duration",
+                "form"
+            ])
+        );
+        assert_eq!(
+            plan_ask["function"]["parameters"]["properties"]["fields"]["maxItems"],
+            5
+        );
+        assert_eq!(
+            plan_ask["function"]["parameters"]["properties"]["fields"]["items"]
+                ["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            plan_ask["function"]["parameters"]["properties"]["fields"]["items"]["properties"]
+                ["input"]["enum"],
+            json!([
+                "date",
+                "number",
+                "time",
+                "text",
+                "paragraph",
+                "url",
+                "duration"
+            ])
         );
         let channel_context = tools
             .iter()

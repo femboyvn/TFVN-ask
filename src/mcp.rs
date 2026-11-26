@@ -622,6 +622,9 @@ mod tests {
                 "plan",
                 "plan_ask",
                 "channel_context",
+                "schedule_create",
+                "schedule_list",
+                "schedule_cancel",
                 "future_lookup"
             ]
         );
@@ -741,6 +744,26 @@ mod tests {
         assert!(parameters["properties"].as_object().unwrap().is_empty());
         assert!(parameters["required"].as_array().unwrap().is_empty());
         assert!(parameters["properties"].get("age_restricted").is_none());
+        let schedule = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "schedule_create")
+            .unwrap();
+        assert_eq!(
+            schedule["function"]["parameters"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            schedule["function"]["parameters"]["required"],
+            json!(["kind", "text", "time", "repeat"])
+        );
+        assert_eq!(
+            schedule["function"]["parameters"]["properties"]["kind"]["enum"],
+            json!(["reminder", "prompt"])
+        );
+        assert_eq!(
+            schedule["function"]["parameters"]["properties"]["repeat"]["enum"],
+            json!(["once", "daily"])
+        );
     }
 
     #[test]
@@ -799,7 +822,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 23);
         let channel_context = tools["result"]["tools"]
             .as_array()
             .unwrap()

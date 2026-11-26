@@ -1,10 +1,11 @@
-//! Read-only chat tools for live information, plans, and local utilities.
+//! Chat tools for live information, plans, local utilities, and schedule requests.
 
 use crate::calculator;
 use crate::export;
 use crate::knowledge;
 use crate::plan;
 use crate::plot;
+use crate::schedule;
 use rand::{rngs::OsRng, Rng};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -134,6 +135,30 @@ pub fn tool_definitions() -> Vec<Value> {
                 "channel_id":{"type":"integer","minimum":1,"description":"Host-supplied channel id"}
             },"required":["name","kind","age_restricted","guild_id","channel_id"],"additionalProperties":false}
         }),
+        json!({
+            "name":"schedule_create",
+            "description":"Save a reminder or a later model reply when the member asks to be messaged at a clock time. kind is reminder to send their words back, or prompt to run a reply then with the usual tools. time is 24-hour HH:MM: 9am is 09:00 and 10pm is 22:00. repeat is once or daily. date is YYYY-MM-DD only for once, and only when they name a calendar day. utc_offset is +HH:MM or -HH:MM only when they name an offset; omit it to use the host offset. Confirm only when status is accepted, and include the id, clock time, offset, and whether it repeats. Do not invent a schedule. There is no live news feed. The later message is text in this channel and does not attach a chart or a file.",
+            "inputSchema":{"type":"object","properties":{
+                "kind":{"type":"string","enum":["reminder","prompt"],"description":"reminder sends the text back. prompt runs a model reply then."},
+                "text":{"type":"string","minLength":1,"maxLength":300,"description":"Reminder words, or the instruction to run later."},
+                "time":{"type":"string","minLength":1,"maxLength":10,"description":"Clock time as HH:MM, 9am, or 10pm."},
+                "repeat":{"type":"string","enum":["once","daily"],"description":"once for a single message, daily for every day."},
+                "date":{"type":"string","minLength":10,"maxLength":10,"description":"YYYY-MM-DD for one message on that day. Omit for the next clock time."},
+                "utc_offset":{"type":"string","minLength":1,"maxLength":9,"description":"Offset such as +07:00. Omit to use the host offset."}
+            },"required":["kind","text","time","repeat"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"schedule_list",
+            "description":"List this member's reminders and scheduled replies in this server. Use when they ask what is scheduled.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        }),
+        json!({
+            "name":"schedule_cancel",
+            "description":"Cancel one of this member's schedules by id. Use only when they ask to cancel it.",
+            "inputSchema":{"type":"object","properties":{
+                "id":{"type":"integer","minimum":1,"description":"Schedule id from schedule_create or schedule_list."}
+            },"required":["id"],"additionalProperties":false}
+        }),
     ]
 }
 
@@ -151,6 +176,10 @@ pub async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Valu
         "plan" => call_plan(arguments),
         "plan_ask" => call_plan_ask(arguments),
         "channel_context" => channel_context(arguments),
+        "schedule_create" | "schedule_list" | "schedule_cancel" => {
+            schedule::parse_tool(name, arguments, 0, schedule::now_unix())?;
+            Ok(json!({"status":"validated"}))
+        }
         _ => Err("Unknown skill tool".into()),
     }
 }
@@ -1201,6 +1230,31 @@ mod tests {
             .unwrap_err(),
             "Channel topic must be at most 300 characters"
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_tools_validate_without_saving() {
+        let client = Client::builder().build().unwrap();
+        let bad = call(
+            &client,
+            "schedule_create",
+            &json!({"kind":"reminder","text":"hi","time":"09:00","repeat":"once","extra":true}),
+        )
+        .await;
+        assert!(bad.is_err());
+        let ok = call(
+            &client,
+            "schedule_create",
+            &json!({"kind":"reminder","text":"message A","time":"10pm","repeat":"once"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["status"], "validated");
+        let listed = call(&client, "schedule_list", &json!({})).await.unwrap();
+        assert_eq!(listed["status"], "validated");
+        assert!(call(&client, "schedule_cancel", &json!({"id":"nope"}))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

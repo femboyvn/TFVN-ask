@@ -2202,6 +2202,15 @@ fn plan_choice_guild(message_guild: Option<u64>, interaction_guild: Option<u64>)
     message_guild.or(interaction_guild)
 }
 
+/// HTTP `GET` message omits `guild_id`. A stored id from another server is refused.
+fn guild_for_fetched_message(message_guild: Option<u64>, interaction_guild: u64) -> Option<u64> {
+    if message_guild.is_some_and(|guild| guild != interaction_guild) {
+        None
+    } else {
+        Some(interaction_guild)
+    }
+}
+
 fn plan_again_id(asker: u64, question: u64) -> String {
     format!("{PLAN_AGAIN_PREFIX}{asker}:{question}")
 }
@@ -4310,7 +4319,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         ctx: &Context,
         interaction: &ComponentInteraction,
     ) -> BotResult<()> {
-        let Some(original) = referenced_user_message(ctx, &interaction.message).await? else {
+        let Some(original) = message_to_answer_again(ctx, interaction).await? else {
             return respond(
                 ctx,
                 interaction,
@@ -4409,7 +4418,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             )
             .await;
         }
-        let question = match interaction
+        let mut question = match interaction
             .channel_id
             .message(&ctx.http, MessageId::new(question_id))
             .await
@@ -4425,10 +4434,18 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
                 .await;
             }
         };
-        if question.author.bot
-            || question.author.id.get() != asker
-            || question.guild_id != Some(guild_id)
-        {
+        let Some(guild) =
+            guild_for_fetched_message(question.guild_id.map(|id| id.get()), guild_id.get())
+        else {
+            eprintln!("Could not rewrite a message from another server");
+            return respond(
+                ctx,
+                interaction,
+                ephemeral_notice("I couldn't find the message to answer again."),
+            )
+            .await;
+        };
+        if question.author.bot || question.author.id.get() != asker {
             return respond(
                 ctx,
                 interaction,
@@ -4436,6 +4453,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             )
             .await;
         }
+        question.guild_id = Some(serenity::all::GuildId::new(guild));
         if !claim_retry(&mut *self.state.model_rewrites.lock().await, question_id) {
             return respond(
                 ctx,
@@ -4547,6 +4565,32 @@ async fn load_parent_channel(
 
 fn present_topic(topic: Option<&str>) -> Option<&str> {
     topic.filter(|topic| topic.chars().any(|c| !c.is_whitespace() && !c.is_control()))
+}
+
+async fn message_to_answer_again(
+    ctx: &Context,
+    interaction: &ComponentInteraction,
+) -> BotResult<Option<Message>> {
+    if let Some(original) = referenced_user_message(ctx, &interaction.message).await? {
+        return Ok(Some(original));
+    }
+    // A component payload often omits the reply reference. The stored answer still has it.
+    let loaded = match interaction
+        .channel_id
+        .message(&ctx.http, interaction.message.id)
+        .await
+    {
+        Ok(message) => message,
+        Err(error) => {
+            eprintln!("Could not load the answer to change: {error}");
+            return Ok(None);
+        }
+    };
+    let Some(original) = referenced_user_message(ctx, &loaded).await? else {
+        eprintln!("Change model answer {} has no reply reference", loaded.id);
+        return Ok(None);
+    };
+    Ok(Some(original))
 }
 
 async fn referenced_user_message(ctx: &Context, message: &Message) -> BotResult<Option<Message>> {
@@ -5481,6 +5525,9 @@ mod tests {
         assert_eq!(parse_model_pick("model-pick:nope:34"), None);
         assert_eq!(parse_model_pick("model-pick:12"), None);
         assert_eq!(parse_model_pick("model-pick:12:34:56"), None);
+        assert_eq!(guild_for_fetched_message(None, 9), Some(9));
+        assert_eq!(guild_for_fetched_message(Some(9), 9), Some(9));
+        assert_eq!(guild_for_fetched_message(Some(4), 9), None);
 
         let tags = vec![endpoints::ForumModelTag {
             name: "claude/opus-5-5".into(),

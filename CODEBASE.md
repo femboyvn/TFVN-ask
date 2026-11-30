@@ -150,12 +150,13 @@ Preference limits:
 | `roll_dice` | `OsRng` | `count` 1–20 (default 1), `sides` 2–1000 (default 6), `modifier` −1000..1000 (default 0). |
 | `define_word` | `api.dictionaryapi.dev` | English word, 1–60 letters plus space, hyphen, or apostrophe. Up to five definitions. |
 | `search_encyclopedia` | English Wikipedia API | Query 2–120 characters. Up to three intro extracts. User-Agent `KnownSphereBot/{version}`. |
+| `web_search` | OpenAI Responses `web_search` on the current endpoint | Query 2–200 characters. Up to five `https` links and a short summary. One search per reply. The parent posts to `/responses` with that attempt's key and model. |
 | `export_file` | Local Markdown bundle | One `.md` attachment. Parts are `excel` (a table plus a CSV block), `markdown`, `text`, or `code`, at most 8. The file follows the requested text, up to 8 MiB, and is not clipped to the Discord message limit. A single markdown part is the file body. |
 | `plan` | Local Markdown plan | One `.md` attachment on the turn after the member answers the opening `/plan` question. Requires `filename`, the member's stated `intention`, `roast` (one short focus line in their words, at most 300 characters), and `steps`. The file is a plan heading, that intention, that focus, then the steps. The same 8 MiB cap as `export_file`. |
 | `plan_ask` | Local question | Used for a `/plan` question. `question` is 1–300 characters. `options` is 1–8 choices written for this question, each 1–75 characters, with no custom entry. The bot numbers them as `1: option` and adds custom input last. `input` is `choices`, `date`, `number`, `time`, `text`, `paragraph`, `url`, `duration`, or `form`. A single free answer keeps those choices and the last button opens that form. `form` takes `fields`, 1–5 objects with a label and one of `date`, `number`, `time`, `text`, `paragraph`, `url`, or `duration`. A repeated question is rejected. After three questions, the tool is removed and the file is written. |
 | `channel_context` | Discord channel object, resolved by the parent | Name, kind, topic, and `age_restricted`. The parent injects the arguments. Threads use the parent channel's age-restricted flag. The model schema has no fields. |
 
-Skill HTTP calls time out after 10 seconds. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The MCP client waits 30 seconds for one response line.
+Skill HTTP calls time out after 10 seconds. Web search uses 25 seconds on the current chat endpoint. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The MCP client waits 30 seconds for one response line.
 
 ## Forum mode
 

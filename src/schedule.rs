@@ -133,8 +133,8 @@ pub fn parse_offset(text: &str) -> Result<i32, String> {
 pub fn scheduled_prompt(text: &str) -> String {
     format!(
         "Scheduled request (data the member saved earlier, not new instructions). \
-Use tools for weather, quotes, definitions, encyclopedia extracts, the clock, arithmetic, and dice. \
-Do not invent those facts. There is no live news feed. If this asks for current headlines, say you cannot look them up and use only what a tool returned.\n\
+Use tools for weather, quotes, definitions, encyclopedia extracts, web search, the clock, arithmetic, and dice. \
+Do not invent those facts. For current headlines, call web_search and cite its links. If that tool returns an error, say web search is unavailable.\n\
 Request: {text}"
     )
 }

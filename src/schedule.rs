@@ -83,7 +83,11 @@ pub enum ToolRequest {
 #[derive(Clone, Debug)]
 pub enum Pending {
     Create(Job),
-    Cancel { id: u64, guild_id: u64, user_id: u64 },
+    Cancel {
+        id: u64,
+        guild_id: u64,
+        user_id: u64,
+    },
 }
 
 pub struct FireUpdate {
@@ -166,7 +170,11 @@ impl Store {
 
     pub fn open(path: PathBuf) -> Self {
         let (next_id, jobs) = load_file(&path);
-        Self { path, next_id, jobs }
+        Self {
+            path,
+            next_id,
+            jobs,
+        }
     }
 
     pub fn stage(
@@ -221,7 +229,13 @@ impl Store {
             .any(|job| job.id == id && job.lease_unix == Some(lease))
     }
 
-    pub fn finish_fire(&mut self, id: u64, lease: i64, now: i64, ok: bool) -> Result<FireUpdate, String> {
+    pub fn finish_fire(
+        &mut self,
+        id: u64,
+        lease: i64,
+        now: i64,
+        ok: bool,
+    ) -> Result<FireUpdate, String> {
         let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
             return Ok(FireUpdate { tell_member: false });
         };
@@ -246,7 +260,12 @@ impl Store {
         }))
     }
 
-    fn stage_cancel(&mut self, id: u64, owner: Owner, ops: &mut Vec<Pending>) -> Result<Value, String> {
+    fn stage_cancel(
+        &mut self,
+        id: u64,
+        owner: Owner,
+        ops: &mut Vec<Pending>,
+    ) -> Result<Value, String> {
         let owned = member_jobs(&preview(&self.jobs, ops)?, owner)
             .iter()
             .any(|job| job.id == id);
@@ -411,7 +430,11 @@ fn advance_failure(jobs: &mut Vec<Job>, index: usize, now: i64) -> Result<bool, 
 
 fn apply_one(jobs: &mut Vec<Job>, op: &Pending) -> Result<(), String> {
     match op {
-        Pending::Cancel { id, guild_id, user_id } => {
+        Pending::Cancel {
+            id,
+            guild_id,
+            user_id,
+        } => {
             jobs.retain(|job| {
                 job.id != *id || job.guild_id != *guild_id || job.user_id != *user_id
             });
@@ -539,7 +562,11 @@ fn format_offset(minutes: i32) -> String {
     format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
-fn parse_create(object: &Map<String, Value>, host_offset: i32, now_unix: i64) -> Result<Draft, String> {
+fn parse_create(
+    object: &Map<String, Value>,
+    host_offset: i32,
+    now_unix: i64,
+) -> Result<Draft, String> {
     reject_unknown(
         object,
         &["kind", "text", "time", "repeat", "date", "utc_offset"],
@@ -648,9 +675,7 @@ fn clean_text(text: &str) -> Result<String, String> {
         return Err("Schedule text cannot include control characters.".into());
     }
     if mentions_someone(text) {
-        return Err(
-            "Schedule text cannot mention everyone, here, a user, or a channel.".into(),
-        );
+        return Err("Schedule text cannot mention everyone, here, a user, or a channel.".into());
     }
     Ok(text.to_owned())
 }
@@ -909,7 +934,14 @@ mod tests {
         (Store::open(path.clone()), path)
     }
 
-    fn local_unix(year: i32, month: Month, day: u8, hour: u8, minute: u8, offset_minutes: i32) -> i64 {
+    fn local_unix(
+        year: i32,
+        month: Month,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        offset_minutes: i32,
+    ) -> i64 {
         let offset = UtcOffset::from_whole_seconds(offset_minutes * 60).unwrap();
         Date::from_calendar_date(year, month, day)
             .unwrap()
@@ -929,7 +961,13 @@ mod tests {
 
     #[test]
     fn clock_and_offset_parse_member_phrases() {
-        assert_eq!(parse_tool("schedule_create", &reminder("message A", "10pm", "once"), 0, 1_700_000_000).is_ok(), true);
+        assert!(parse_tool(
+            "schedule_create",
+            &reminder("message A", "10pm", "once"),
+            0,
+            1_700_000_000
+        )
+        .is_ok());
         let request = parse_tool(
             "schedule_create",
             &json!({"kind":"prompt","text":"a short briefing about the news","time":"9am","repeat":"daily","utc_offset":"+07:00"}),
@@ -992,13 +1030,7 @@ mod tests {
         assert!(parse_tool("schedule_cancel", &json!({"id": 0}), 0, now).is_err());
         assert!(parse_tool("schedule_cancel", &json!({"id": "nope"}), 0, now).is_err());
         let long = "a".repeat(301);
-        assert!(parse_tool(
-            "schedule_create",
-            &reminder(&long, "09:00", "once"),
-            0,
-            now
-        )
-        .is_err());
+        assert!(parse_tool("schedule_create", &reminder(&long, "09:00", "once"), 0, now).is_err());
     }
 
     #[test]
@@ -1052,7 +1084,11 @@ mod tests {
             .is_empty());
         let mut cancel_ops = Vec::new();
         assert!(store
-            .stage(ToolRequest::Cancel(created["id"].as_u64().unwrap()), other, &mut cancel_ops)
+            .stage(
+                ToolRequest::Cancel(created["id"].as_u64().unwrap()),
+                other,
+                &mut cancel_ops
+            )
             .is_err());
         drop(store);
         let reopened = Store::open(path.clone());
@@ -1083,8 +1119,13 @@ mod tests {
         }
         assert!(store
             .stage(
-                parse_tool("schedule_create", &reminder("one more", "22:00", "once"), 0, now)
-                    .unwrap(),
+                parse_tool(
+                    "schedule_create",
+                    &reminder("one more", "22:00", "once"),
+                    0,
+                    now
+                )
+                .unwrap(),
                 owner(),
                 &mut ops,
             )
@@ -1097,7 +1138,10 @@ mod tests {
             .stage(ToolRequest::Cancel(id), owner(), &mut cancel)
             .unwrap();
         let listed = store.list_for(owner(), &cancel).unwrap();
-        assert_eq!(listed["schedules"].as_array().unwrap().len(), MAX_SCHEDULES - 1);
+        assert_eq!(
+            listed["schedules"].as_array().unwrap().len(),
+            MAX_SCHEDULES - 1
+        );
         store.apply(&cancel).unwrap();
         assert!(!store.jobs.iter().any(|job| job.id == id));
         store.jobs[0].next_unix = 50;
@@ -1119,8 +1163,13 @@ mod tests {
         let mut ops = Vec::new();
         store
             .stage(
-                parse_tool("schedule_create", &reminder("message A", "22:00", "once"), 0, now)
-                    .unwrap(),
+                parse_tool(
+                    "schedule_create",
+                    &reminder("message A", "22:00", "once"),
+                    0,
+                    now,
+                )
+                .unwrap(),
                 owner(),
                 &mut ops,
             )
@@ -1145,7 +1194,12 @@ mod tests {
             .find(|job| job.repeat == Repeat::Once)
             .unwrap()
             .id;
-        store.jobs.iter_mut().find(|job| job.id == once_id).unwrap().next_unix = 10;
+        store
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == once_id)
+            .unwrap()
+            .next_unix = 10;
         let mut at = 100;
         for _ in 0..2 {
             let due = store.claim_due(at).unwrap();

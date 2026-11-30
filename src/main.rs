@@ -219,6 +219,7 @@ struct MemoryAction {
     skip_history: bool,
 }
 
+#[derive(Clone, Copy)]
 struct ChatScope {
     guild: u64,
     user: u64,
@@ -534,7 +535,7 @@ impl State {
         messages.push(json!({"role": "user", "content": prompt}));
         let attempts = self.attempts_for(model);
         let primary = endpoints::retry_in_order(attempts, |attempt| {
-            self.complete_chat_attempt(&messages, attempt, channel_facts)
+            self.complete_chat_attempt(&messages, attempt, channel_facts, scope)
         })
         .await;
         let ((text, images, files, ask), label) = match primary {
@@ -550,7 +551,7 @@ impl State {
                     "Chat attempt returned an empty response. Trying the same model on another endpoint."
                 );
                 endpoints::retry_in_order(fallbacks, |attempt| {
-                    self.complete_chat_attempt(&messages, attempt, channel_facts)
+                    self.complete_chat_attempt(&messages, attempt, channel_facts, scope)
                 })
                 .await?
             }
@@ -570,6 +571,7 @@ impl State {
         base_messages: &[Value],
         attempt: endpoints::Attempt,
         channel_facts: &skills::ChannelFacts,
+        scope: ChatScope,
     ) -> Result<
         (
             String,
@@ -584,7 +586,15 @@ impl State {
         let tools = tools_for_plan_messages(self.memory_mcp.chat_tools(), &messages);
         let finishing = messages_finish_plan(&messages);
         let mut asked_for_file = false;
-        let mut round = ChatToolRound::default();
+        let mut round = ChatToolRound {
+            owner: Some(schedule::Owner {
+                guild_id: scope.guild,
+                channel_id: scope.channel,
+                user_id: scope.user,
+            }),
+            allow_schedule: scope.allow_schedule,
+            ..ChatToolRound::default()
+        };
         for _ in 0..4 {
             let payload = match self.next_usable_payload(&attempt, &messages, &tools).await {
                 Ok(payload) => payload,
@@ -593,7 +603,7 @@ impl State {
                         "Chat attempt {} omitted the caption after a tool. Sending the tool result.",
                         attempt.label()
                     );
-                    return Ok((String::new(), round.images, round.files, round.ask));
+                    return self.finish_chat_attempt(String::new(), round).await;
                 }
                 Err(error) => return Err(error),
             };
@@ -613,10 +623,27 @@ impl State {
                     messages.push(json!({"role": "user", "content": nudge}));
                     continue;
                 }
-                return Ok((response, round.images, round.files, round.ask));
+                return self.finish_chat_attempt(response, round).await;
             }
         }
         Err("The AI made too many consecutive tool requests.".into())
+    }
+
+    async fn finish_chat_attempt(
+        &self,
+        text: String,
+        round: ChatToolRound,
+    ) -> Result<
+        (
+            String,
+            Vec<Vec<u8>>,
+            Vec<(String, Vec<u8>)>,
+            Option<plan::PlanAsk>,
+        ),
+        String,
+    > {
+        self.schedules.lock().await.apply(&round.schedule_ops)?;
+        Ok((text, round.images, round.files, round.ask))
     }
 
     async fn next_usable_payload(
@@ -717,6 +744,9 @@ impl State {
         if let Some(error) = blocked_plan_ask(name, raw_arguments, messages, round.ask.is_some()) {
             return Ok(json!({"error": error}).to_string());
         }
+        if schedule::is_schedule_tool(name) {
+            return Ok(self.schedule_tool_content(name, raw_arguments, round).await);
+        }
         let result = self
             .invoke_chat_tool(name, raw_arguments, channel_facts)
             .await;
@@ -728,6 +758,44 @@ impl State {
             }
             Err(error) => json!({"error":error}).to_string(),
         })
+    }
+
+    async fn schedule_tool_content(
+        &self,
+        name: &str,
+        raw_arguments: &str,
+        round: &mut ChatToolRound,
+    ) -> String {
+        match self.stage_schedule_tool(name, raw_arguments, round).await {
+            Ok(value) => value.to_string(),
+            Err(error) => json!({"error": error}).to_string(),
+        }
+    }
+
+    async fn stage_schedule_tool(
+        &self,
+        name: &str,
+        raw_arguments: &str,
+        round: &mut ChatToolRound,
+    ) -> Result<Value, String> {
+        if !round.allow_schedule {
+            return Err("Schedules are not available on this turn.".into());
+        }
+        let owner = round
+            .owner
+            .ok_or("Schedules are not available on this turn.")?;
+        let arguments = serde_json::from_str::<Value>(raw_arguments)
+            .map_err(|_| "Invalid tool arguments".to_owned())?;
+        let request = schedule::parse_tool(
+            name,
+            &arguments,
+            self.config.schedule_utc_offset_minutes,
+            schedule::now_unix(),
+        )?;
+        self.schedules
+            .lock()
+            .await
+            .stage(request, owner, &mut round.schedule_ops)
     }
 
     async fn invoke_chat_tool(
@@ -1395,7 +1463,8 @@ async fn send_prompt_chunks(
     ctx: &Context,
     message: &Message,
     visible: &str,
-    generated: &GeneratedReply,
+    images: &[Vec<u8>],
+    files: &[(String, Vec<u8>)],
     asked: Option<&Asked>,
 ) -> BotResult<()> {
     let asker = message.author.id.get();
@@ -1405,8 +1474,8 @@ async fn send_prompt_chunks(
                 ctx,
                 message,
                 chunk,
-                &generated.images,
-                &generated.files,
+                images,
+                files,
                 asked.map(|asked| asked_controls(asker, asked)),
             )
             .await?;
@@ -2566,6 +2635,7 @@ impl Handler {
                     user: ready.user,
                     channel: message.channel_id.get(),
                     phase: ready.phase,
+                    allow_schedule: true,
                 },
                 &action,
                 Some(&history_messages),
@@ -2896,6 +2966,7 @@ impl Handler {
                     user: message.author.id.get(),
                     channel: message.channel_id.get(),
                     phase,
+                    allow_schedule: true,
                 },
                 &action,
                 None,
@@ -2929,7 +3000,15 @@ impl Handler {
             !generated.images.is_empty(),
             !generated.files.is_empty(),
         );
-        send_prompt_chunks(ctx, message, &visible, &generated, asked.as_ref()).await?;
+        send_prompt_chunks(
+            ctx,
+            message,
+            &visible,
+            &generated.images,
+            &generated.files,
+            asked.as_ref(),
+        )
+        .await?;
         if let Err(error) = self.state.model_locks.remember(&lock_key, &generated.label) {
             eprintln!("Could not save the model lock: {error}");
         }
@@ -3858,6 +3937,7 @@ impl Handler {
                     user: asker,
                     channel: reply_to.channel_id.get(),
                     phase: Some(PlanPhase::Continue),
+                    allow_schedule: true,
                 },
                 &MemoryAction::default(),
                 None,
@@ -3970,6 +4050,7 @@ impl Handler {
                     user: asker,
                     channel: bot_message.channel_id.get(),
                     phase: Some(PlanPhase::Continue),
+                    allow_schedule: true,
                 },
                 &MemoryAction::default(),
                 Some(&history_messages),
@@ -4402,7 +4483,7 @@ async fn referenced_user_message(ctx: &Context, message: &Message) -> BotResult<
 
 #[serenity::async_trait]
 impl EventHandler for Handler {
-    async fn ready(&self, _ctx: Context, ready: Ready) {
+    async fn ready(&self, ctx: Context, ready: Ready) {
         self.state
             .bot_id
             .store(ready.user.id.get(), Ordering::Relaxed);
@@ -4411,6 +4492,7 @@ impl EventHandler for Handler {
             ready.user.name,
             self.state.config.endpoints.default_label()
         );
+        start_schedule_loop(&self.state, ctx.http);
     }
 
     async fn message(&self, ctx: Context, message: Message) {
@@ -4461,6 +4543,156 @@ impl EventHandler for Handler {
             eprintln!("Interaction failed: {error}");
         }
     }
+}
+
+const SCHEDULE_TICK: Duration = Duration::from_secs(30);
+
+fn start_schedule_loop(state: &Arc<State>, http: Arc<serenity::http::Http>) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SCHEDULE_TICK).await;
+            if let Err(error) = fire_due_schedules(&state, http.as_ref()).await {
+                eprintln!("Schedule tick failed: {error}");
+            }
+        }
+    });
+}
+
+async fn fire_due_schedules(state: &State, http: &serenity::http::Http) -> Result<(), String> {
+    let due = state
+        .schedules
+        .lock()
+        .await
+        .claim_due(schedule::now_unix())?;
+    for job in due {
+        if let Err(error) = fire_scheduled_job(state, http, job).await {
+            eprintln!("Schedule delivery failed: {error}");
+        }
+    }
+    Ok(())
+}
+
+async fn fire_scheduled_job(
+    state: &State,
+    http: &serenity::http::Http,
+    job: schedule::Job,
+) -> Result<(), String> {
+    let Some(lease) = job.lease_unix else {
+        return Ok(());
+    };
+    if !state.schedules.lock().await.still_leased(job.id, lease) {
+        return Ok(());
+    }
+    let ok = match deliver_scheduled_job(state, http, &job).await {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("Schedule {} failed: {error}", job.id);
+            false
+        }
+    };
+    let update =
+        state
+            .schedules
+            .lock()
+            .await
+            .finish_fire(job.id, lease, schedule::now_unix(), ok)?;
+    if update.tell_member {
+        let _ = send_schedule_text(
+            http,
+            job.channel_id,
+            job.user_id,
+            "I couldn't send that scheduled message.",
+            &[],
+        )
+        .await;
+    }
+    Ok(())
+}
+
+async fn deliver_scheduled_job(
+    state: &State,
+    http: &serenity::http::Http,
+    job: &schedule::Job,
+) -> Result<(), String> {
+    let (body, files) = match job.kind {
+        schedule::Kind::Reminder => (job.text.clone(), Vec::new()),
+        schedule::Kind::Prompt => {
+            let facts =
+                load_channel_facts(http, ChannelId::new(job.channel_id), job.guild_id).await;
+            let generated = state
+                .generate_chat_response(
+                    &Value::String(schedule::scheduled_prompt(&job.text)),
+                    ChatScope {
+                        guild: job.guild_id,
+                        user: job.user_id,
+                        channel: job.channel_id,
+                        phase: None,
+                        allow_schedule: false,
+                    },
+                    &MemoryAction::default(),
+                    None,
+                    None,
+                    &facts,
+                )
+                .await?;
+            let text = generated.text.trim();
+            if text.is_empty() {
+                return Err("The scheduled reply was empty.".into());
+            }
+            (text.to_owned(), Vec::new())
+        }
+    };
+    send_schedule_text(http, job.channel_id, job.user_id, &body, &files).await
+}
+
+async fn send_schedule_text(
+    http: &serenity::http::Http,
+    channel_id: u64,
+    user_id: u64,
+    body: &str,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    let mention = UserId::new(user_id);
+    for (index, chunk) in scheduled_chunks(user_id, body).into_iter().enumerate() {
+        let mut message = CreateMessage::new()
+            .content(chunk)
+            .allowed_mentions(CreateAllowedMentions::new().users([mention]));
+        if index == 0 && !files.is_empty() {
+            message = message.add_files(schedule_formula_files(files));
+        }
+        ChannelId::new(channel_id)
+            .send_message(http, message)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn schedule_formula_files(files: &[(String, Vec<u8>)]) -> Vec<CreateAttachment> {
+    files
+        .iter()
+        .map(|(name, bytes)| CreateAttachment::bytes(bytes.clone(), name.clone()))
+        .collect()
+}
+
+fn scheduled_chunks(user_id: u64, body: &str) -> Vec<String> {
+    let mention = format!("<@{user_id}>");
+    let mut chunks = split_discord_message(body);
+    if chunks.is_empty() {
+        return vec![mention];
+    }
+    let combined = format!("{mention}\n{}", chunks[0]);
+    if combined.chars().count() <= MAX_DISCORD_MESSAGE_LENGTH {
+        chunks[0] = combined;
+    } else {
+        chunks.insert(0, mention);
+    }
+    chunks
 }
 
 #[tokio::main]
@@ -4519,6 +4751,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         spent_retries: Mutex::new(HashSet::new()),
         model_rewrites: Mutex::new(HashSet::new()),
         model_locks: ModelLocks::load(),
+        schedules: Mutex::new(schedule::Store::load()),
     });
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
@@ -4534,6 +4767,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_message_mentions_the_member_and_stays_within_discord() {
+        assert_eq!(
+            scheduled_chunks(7, "stretch"),
+            vec!["<@7>\nstretch".to_owned()]
+        );
+        let long = "word ".repeat(500);
+        let chunks = scheduled_chunks(7, &long);
+        assert!(chunks[0].starts_with("<@7>"));
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.chars().count() <= MAX_DISCORD_MESSAGE_LENGTH));
+    }
 
     #[test]
     fn plan_keyword_is_only_a_leading_token() {
@@ -5340,9 +5587,11 @@ mod tests {
         let history = dir.join(format!("knowsphere-main-{pid}-{id}-history.json"));
         let memory = dir.join(format!("knowsphere-main-{pid}-{id}-memory.json"));
         let locks = dir.join(format!("knowsphere-main-{pid}-{id}-locks.json"));
+        let schedules = dir.join(format!("knowsphere-main-{pid}-{id}-schedules.json"));
         let _ = std::fs::remove_file(&history);
         let _ = std::fs::remove_file(&memory);
         let _ = std::fs::remove_file(&locks);
+        let _ = std::fs::remove_file(&schedules);
         let memory_mcp = MemoryMcp::connect_for_test(history.clone(), memory.clone())
             .await
             .unwrap();
@@ -5359,6 +5608,7 @@ mod tests {
                 wake_names: parse_wake_names("KnownSphere,TransGPT").unwrap(),
                 forum_channel: None,
                 forum_models: Vec::new(),
+                schedule_utc_offset_minutes: 0,
             },
             http,
             memory_mcp,
@@ -5370,8 +5620,30 @@ mod tests {
             spent_retries: Mutex::new(HashSet::new()),
             model_rewrites: Mutex::new(HashSet::new()),
             model_locks: ModelLocks::open_for_test(locks.clone()),
+            schedules: Mutex::new(schedule::Store::open(schedules.clone())),
         };
-        (state, TempPaths(vec![history, memory, locks]))
+        let mut schedules_tmp = schedules.clone().into_os_string();
+        schedules_tmp.push(".tmp");
+        (
+            state,
+            TempPaths(vec![
+                history,
+                memory,
+                locks,
+                schedules,
+                PathBuf::from(schedules_tmp),
+            ]),
+        )
+    }
+
+    fn member_scope(allow_schedule: bool) -> ChatScope {
+        ChatScope {
+            guild: 1,
+            user: 2,
+            channel: 3,
+            phase: None,
+            allow_schedule,
+        }
     }
 
     fn sample_message(name: &str, content: &str, id: u64) -> Message {
@@ -5477,7 +5749,7 @@ mod tests {
         let base_messages = [json!({"role":"user","content":"hi"})];
         let attempt = state.attempts_for(None).into_iter().next().unwrap();
         let (text, images, files, ask) = state
-            .complete_chat_attempt(&base_messages, attempt, &facts)
+            .complete_chat_attempt(&base_messages, attempt, &facts, member_scope(false))
             .await
             .unwrap();
         assert_eq!(text, "after empty");
@@ -5486,7 +5758,7 @@ mod tests {
         assert!(ask.is_none());
         let attempt = state.attempts_for(None).into_iter().next().unwrap();
         let empty = state
-            .complete_chat_attempt(&base_messages, attempt, &facts)
+            .complete_chat_attempt(&base_messages, attempt, &facts, member_scope(false))
             .await
             .unwrap_err();
         assert!(empty.contains("empty response"));
@@ -5552,6 +5824,7 @@ mod tests {
                 &base_messages,
                 state.attempts_for(None).into_iter().next().unwrap(),
                 &facts,
+                member_scope(false),
             )
             .await
             .unwrap();
@@ -5564,6 +5837,7 @@ mod tests {
                 &base_messages,
                 state.attempts_for(None).into_iter().next().unwrap(),
                 &facts,
+                member_scope(false),
             )
             .await
             .unwrap();
@@ -5573,6 +5847,7 @@ mod tests {
                 &base_messages,
                 state.attempts_for(None).into_iter().next().unwrap(),
                 &facts,
+                member_scope(false),
             )
             .await
             .unwrap();
@@ -5582,6 +5857,7 @@ mod tests {
                 &base_messages,
                 state.attempts_for(None).into_iter().next().unwrap(),
                 &facts,
+                member_scope(false),
             )
             .await
             .unwrap();
@@ -5591,6 +5867,7 @@ mod tests {
                 &base_messages,
                 state.attempts_for(None).into_iter().next().unwrap(),
                 &facts,
+                member_scope(false),
             )
             .await
             .unwrap_err();
@@ -5600,10 +5877,89 @@ mod tests {
                 &base_messages,
                 state.attempts_for(None).into_iter().next().unwrap(),
                 &facts,
+                member_scope(false),
             )
             .await
             .unwrap_err();
         assert!(consecutive.contains("too many consecutive"));
+    }
+
+    #[tokio::test]
+    async fn schedule_is_saved_only_after_the_reply_succeeds() {
+        let stretch = r#"{"kind":"reminder","text":"stretch","time":"22:00","repeat":"daily"}"#;
+        let later = r#"{"kind":"reminder","text":"water later","time":"22:00","repeat":"daily"}"#;
+        let base = serve_responses(vec![
+            (200, tool_payload(&[("off", "schedule_create", stretch)])),
+            (200, text_payload("Not now.")),
+            (200, tool_payload(&[("on", "schedule_create", stretch)])),
+            (200, text_payload("I will remind you.")),
+            (200, tool_payload(&[("drop", "schedule_create", later)])),
+            (200, empty_payload()),
+            (200, empty_payload()),
+            (200, empty_payload()),
+        ])
+        .await;
+        let (mut state, files) = test_state(&base).await;
+        state.config.schedule_utc_offset_minutes = 420;
+        let facts = facts();
+        let base_messages = [json!({"role":"user","content":"remind me"})];
+        let blocked = state
+            .one_tool_content(
+                &json!({"id":"1","function":{"name":"schedule_create","arguments":stretch}}),
+                &facts,
+                &mut ChatToolRound::default(),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(blocked.contains("not available"));
+        let schedule_path = files
+            .0
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with("schedules.json"))
+            })
+            .unwrap();
+        let (text, _, _, _) = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+                member_scope(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, "Not now.");
+        assert!(!schedule_path.exists());
+        let (text, _, _, _) = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+                member_scope(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, "I will remind you.");
+        let saved = std::fs::read_to_string(schedule_path).unwrap();
+        assert!(saved.contains("stretch"));
+        assert!(saved.contains("\"utc_offset_minutes\": 420"));
+        assert!(!saved.contains("water later"));
+        let failed = state
+            .complete_chat_attempt(
+                &base_messages,
+                state.attempts_for(None).into_iter().next().unwrap(),
+                &facts,
+                member_scope(true),
+            )
+            .await
+            .unwrap_err();
+        assert!(failed.contains("empty response"));
+        let saved = std::fs::read_to_string(schedule_path).unwrap();
+        assert!(saved.contains("stretch"));
+        assert!(!saved.contains("water later"));
     }
 
     #[tokio::test]
@@ -5652,6 +6008,7 @@ mod tests {
             user: 2,
             channel: 3,
             phase: Some(PlanPhase::Opening),
+            allow_schedule: false,
         };
         let action = MemoryAction {
             notes: vec!["No memory action".to_owned()],
@@ -5676,6 +6033,7 @@ mod tests {
             user: 2,
             channel: 3,
             phase: None,
+            allow_schedule: false,
         };
         let reply = state
             .generate_chat_response(

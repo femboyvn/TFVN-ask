@@ -33,6 +33,7 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/skills.rs` | Weather, quotes, clock, dice, charts, exports, plans, channel context, and dispatch into calculator, knowledge, plot, export, and plan |
 | `src/calculator.rs` | Arithmetic parser used by the `calculate` and `plot` tools |
 | `src/plot.rs` | Line, bar, and scatter sampling. `src/plot.py` draws the PNG with matplotlib |
+| `src/formula.rs` | Numbered formula images in a reply. The caption under each formula is red. `src/formula.py` draws each PNG with matplotlib |
 | `src/export.rs` | Markdown bundle for an Excel sheet, note, text, or source the member asked to download |
 | `src/plan.rs` | Numbered choices for a `/plan` question, and the Markdown file: intention, focus, then steps |
 | `src/knowledge.rs` | Free Dictionary API and English Wikipedia search |

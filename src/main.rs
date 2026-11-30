@@ -1,6 +1,7 @@
 mod calculator;
 mod endpoints;
 mod export;
+mod formula;
 mod forum;
 mod knowledge;
 mod mcp;
@@ -96,6 +97,7 @@ member supplied. y = x! is the formula x!, with postfix factorial. Do not
 invent points or an x range; ask for the range when a formula has none. Do not
 write Python, matplotlib, or other source code. When the tool result says
 image_attached, write a short caption only. The bot attaches the chart image.
+When an answer uses a formula, write it in TeX (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`, or a math environment). The bot replaces each formula with [Formula N] or [Công thức N] and attaches a numbered image. Do not invent those mentions.
 When a member asks to export, download, or save an Excel sheet, Markdown,
 plain text, or source code, call export_file. Bundle every requested part
 into that one Markdown file. Include the full text they asked for. Do not
@@ -1424,6 +1426,20 @@ async fn prompt_reference_context(ctx: &Context, message: &Message, include: boo
     chain
 }
 
+async fn with_formula_files(
+    text: &str,
+    images: &[Vec<u8>],
+    files: &[(String, Vec<u8>)],
+) -> (String, Vec<(String, Vec<u8>)>) {
+    let room = export::MAX_REPLY_ATTACHMENTS
+        .saturating_sub(images.len())
+        .saturating_sub(files.len());
+    let (text, formulas) = formula::attach(text, room).await;
+    let mut combined = files.to_vec();
+    combined.extend(formulas);
+    (text, combined)
+}
+
 async fn send_forum_answer(
     ctx: &Context,
     message: &Message,
@@ -1434,11 +1450,12 @@ async fn send_forum_answer(
         generated.ask.as_ref(),
         !generated.files.is_empty(),
     );
+    let (body, files) = with_formula_files(&body, &generated.images, &generated.files).await;
     let visible = visible_reply(
         &body,
         &generated.label,
         !generated.images.is_empty(),
-        !generated.files.is_empty(),
+        !files.is_empty(),
     );
     let asker = message.author.id.get();
     for (index, chunk) in split_discord_message(&visible).into_iter().enumerate() {
@@ -1448,7 +1465,7 @@ async fn send_forum_answer(
                 message,
                 chunk,
                 &generated.images,
-                &generated.files,
+                &files,
                 asked.as_ref().map(|asked| asked_controls(asker, asked)),
             )
             .await?;
@@ -2263,11 +2280,12 @@ async fn deliver_generated(
         generated.ask.as_ref(),
         !generated.files.is_empty(),
     );
+    let (body, files) = with_formula_files(&body, &generated.images, &generated.files).await;
     let visible = visible_reply(
         &body,
         &generated.label,
         !generated.images.is_empty(),
-        !generated.files.is_empty(),
+        !files.is_empty(),
     );
     for (index, chunk) in split_discord_message(&visible).into_iter().enumerate() {
         if index == 0 {
@@ -2276,7 +2294,7 @@ async fn deliver_generated(
                 reply_to,
                 chunk,
                 &generated.images,
-                &generated.files,
+                &files,
                 asked.as_ref().map(|asked| asked_controls(asker, asked)),
             )
             .await?;
@@ -2994,18 +3012,19 @@ impl Handler {
             generated.ask.as_ref(),
             !generated.files.is_empty(),
         );
+        let (body, files) = with_formula_files(&body, &generated.images, &generated.files).await;
         let visible = visible_reply(
             &body,
             &generated.label,
             !generated.images.is_empty(),
-            !generated.files.is_empty(),
+            !files.is_empty(),
         );
         send_prompt_chunks(
             ctx,
             message,
             &visible,
             &generated.images,
-            &generated.files,
+            &files,
             asked.as_ref(),
         )
         .await?;
@@ -3196,7 +3215,8 @@ impl Handler {
         } else {
             "Wake names are disabled.".into()
         };
-        reply(ctx, message, format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and model in this channel\n`{prefix} summarize [1-100]` - summarize recent messages\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\nAsk me for definitions, background facts, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.\nIn an age-restricted channel I can answer adult topics. Minors are still off limits.\nYou can also ask me to remember a nickname, show what I remember, forget you, or turn memory off/on.\nStart a forum topic with `/plan`, or mention me with `/plan` first. I'll ask one question with a few choices, as `1: option`, `2: option`, and Custom. A date, number, time, link, duration, short answer, or longer note keeps those choices and adds a button that opens a form. Several facts open one form with up to five fields. If something important is still unknown, I ask a different question. I will not ask the same thing again. Then I attach the Markdown plan.\nMention me or reply to one of my messages to chat.\nReact with 🔄 on an answer to try it once. To try again, react on the new answer.\nLater messages in this chat stay on the model from the first answer.\nPress Change model on an answer, then pick the new model from the list.")).await
+        reply(ctx, message, format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and model in this channel\n`{prefix} summarize [1-100]` - summarize recent messages\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\nAsk me for definitions, background facts, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.
+A formula in an answer is attached as a numbered image. The message cites [Formula 1] or [Công thức 1].\nIn an age-restricted channel I can answer adult topics. Minors are still off limits.\nYou can also ask me to remember a nickname, show what I remember, forget you, or turn memory off/on.\nStart a forum topic with `/plan`, or mention me with `/plan` first. I'll ask one question with a few choices, as `1: option`, `2: option`, and Custom. A date, number, time, link, duration, short answer, or longer note keeps those choices and adds a button that opens a form. Several facts open one form with up to five fields. If something important is still unknown, I ask a different question. I will not ask the same thing again. Then I attach the Markdown plan.\nMention me or reply to one of my messages to chat.\nReact with 🔄 on an answer to try it once. To try again, react on the new answer.\nLater messages in this chat stay on the model from the first answer.\nPress Change model on an answer, then pick the new model from the list.")).await
     }
 
     async fn handle_command(
@@ -4644,7 +4664,7 @@ async fn deliver_scheduled_job(
             if text.is_empty() {
                 return Err("The scheduled reply was empty.".into());
             }
-            (text.to_owned(), Vec::new())
+            formula::attach(text, export::MAX_REPLY_ATTACHMENTS).await
         }
     };
     send_schedule_text(http, job.channel_id, job.user_id, &body, &files).await

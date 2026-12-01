@@ -102,8 +102,11 @@ The chat model can call these tools. It is instructed to use them for live facts
 | A dice roll | `roll_dice` | The host CSPRNG. Default is one six-sided die |
 | An English definition | `define_word` | [Free Dictionary API](https://dictionaryapi.dev/) |
 | Background facts | `search_encyclopedia` | [English Wikipedia](https://en.wikipedia.org/) |
-| News, releases, prices, or other facts that may have changed | `web_search` | OpenAI web search on the chat endpoint answering that turn |
+| One current fact, such as a headline, release, or price | `web_search` | OpenAI web search on the chat endpoint answering that turn |
+| A research question, a comparison, or more than one current fact | `research` | Two of those web searches on the same endpoint |
 | Which channel this is | `channel_context` | The Discord channel the bot is answering in |
+
+A research question runs both searches together. The reply cites the links. An endpoint without web search says so instead of guessing. One reply uses either one `web_search` or one `research`.
 
 Weather results are model forecasts, not official warnings. The quote API has no topic filter. Dictionary and Wikipedia results can be incomplete. Give a city for weather. The bot does not guess a member's location. A chart uses the numbers or formula in the request. The Docker image attaches it as a PNG. A host without Python 3 and matplotlib cannot draw one. An export request becomes one Markdown file attached to the reply. A sheet inside that file is a table plus a CSV block. The file is as long as the request, up to 8 MiB.
 

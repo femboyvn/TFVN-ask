@@ -619,6 +619,7 @@ mod tests {
                 "define_word",
                 "search_encyclopedia",
                 "web_search",
+                "research",
                 "export_file",
                 "plan",
                 "plan_ask",
@@ -823,7 +824,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 24);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 25);
         let channel_context = tools["result"]["tools"]
             .as_array()
             .unwrap()

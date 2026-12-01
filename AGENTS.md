@@ -2,6 +2,12 @@
 
 KnownSphere (`knowsphere`) is a Discord bot. One Rust binary handles guild chat, an optional forum channel, and a child process that owns member memory. Read `CODEBASE.md` for the map and `CODING_CONVENTION.md` for how to change the code. `docs/forum-chat.md` is the operator guide for forum mode. `README.md` has no usable text.
 
+## Codex skills
+
+Install Superpowers from the Codex Plugins directory. In the Codex CLI, open `/plugins` and search for **Superpowers**.
+
+Use `$grill-me` with a plan or decision to stress-test it. Codex loads the project skills from `.agents/skills/`. When `grill-me` invokes `grilling`, read and follow [the companion skill](.agents/skills/grilling/SKILL.md). Both come from [Matt Pocock’s skills repository](https://github.com/mattpocock/skills/tree/main/skills/productivity) and are covered by the [MIT license](.agents/skills/LICENSE-mattpocock).
+
 ## Verify
 
 From the repo root, with a stable Rust toolchain that includes rustfmt and clippy:

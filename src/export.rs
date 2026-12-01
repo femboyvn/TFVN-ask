@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 const MAX_FILENAME_CHARS: usize = 60;
 const MAX_PARTS: usize = 8;
 const MAX_LANGUAGE_CHARS: usize = 20;
-const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REPLY_ATTACHMENTS: usize = 10;
 const FILE_UNUSABLE: &str = "The export file could not be attached.";
 

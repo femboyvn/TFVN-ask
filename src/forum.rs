@@ -348,6 +348,10 @@ pub struct DownloadResult {
 }
 
 impl DownloadResult {
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        self.bytes
+    }
+
     pub fn bytes(id: u64, bytes: Vec<u8>) -> Self {
         Self {
             id,

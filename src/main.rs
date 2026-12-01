@@ -187,6 +187,12 @@ enum PlanPhase {
 }
 
 const PLAN_TOPIC_MISSING: &str = "Topic: (not stated yet).";
+const PLAN_QUESTION_GUIDANCE: &str = r#"When asking a /plan question, build on the member's stated goal, constraints, and latest answer.
+If the goal is unclear, ask what outcome they want in their own words.
+Otherwise, ask about the unresolved decision that would most change the plan and whose prerequisite decisions are settled.
+Make the question specific to their situation. When a real tradeoff matters, name its consequence in the question.
+When the context supports a recommendation, put the recommended option first, label it in the member's language, and explain why it fits in the question itself.
+Treat recommendations as proposals until the member confirms one. Use available tools for verifiable facts and ask the member for decisions or details only they can supply."#;
 const PLAN_OPENING_NOTE: &str = "\
 This /plan session just started. Ask one short question that follows from their message. \
 If they have not said what the plan is for, ask that. If they have, ask the most important unknown. \
@@ -1662,7 +1668,10 @@ fn reply_continues_plan(earlier_user_texts: &[&str]) -> bool {
 
 fn chat_system_prompt(channel_note: &str, phase: Option<PlanPhase>) -> String {
     match phase {
-        Some(phase) => format!("{SYSTEM_PROMPT}\n\n{channel_note}\n\n{}", phase.note()),
+        Some(phase) => format!(
+            "{SYSTEM_PROMPT}\n\n{channel_note}\n\n{PLAN_QUESTION_GUIDANCE}\n\n{}",
+            phase.note()
+        ),
         None => format!("{SYSTEM_PROMPT}\n\n{channel_note}"),
     }
 }
@@ -5056,6 +5065,22 @@ mod tests {
         assert!(normal.contains("follows from what they just said"));
         assert!(normal.contains("has not already asked it"));
         assert!(continued.contains("roast is one short line"));
+    }
+
+    #[test]
+    fn planning_interview_guidance_is_sent_only_during_plan_sessions() {
+        for guidance in [
+            "ask what outcome they want",
+            "prerequisite decisions are settled",
+            "put the recommended option first",
+        ] {
+            for phase in [PlanPhase::Opening, PlanPhase::Continue] {
+                let prompt = chat_system_prompt("channel-note", Some(phase));
+                assert!(prompt.contains(guidance), "{phase:?} omitted {guidance}");
+            }
+            let normal = chat_system_prompt("channel-note", None);
+            assert!(!normal.contains(guidance));
+        }
     }
 
     #[test]

@@ -99,8 +99,14 @@ pub fn parse_response(payload: &Value, query: &str) -> Result<Value, String> {
     let mut summary = String::new();
     let mut results = Vec::new();
     if let Some(output) = payload.get("output").and_then(Value::as_array) {
-        for item in output {
-            collect_item(item, &mut summary, &mut results);
+        for message in output.iter().filter(|item| item["type"] == "message") {
+            collect_message(message, &mut summary, &mut results);
+        }
+        for call in output
+            .iter()
+            .filter(|item| item["type"] == "web_search_call")
+        {
+            collect_sources(call.get("action"), &mut results);
         }
     }
     if results.is_empty() {
@@ -115,32 +121,18 @@ pub fn parse_response(payload: &Value, query: &str) -> Result<Value, String> {
 }
 
 pub fn cited_sources(result: &Value) -> Vec<(String, String)> {
-    result
-        .get("results")
-        .and_then(Value::as_array)
-        .map(|results| {
-            results
-                .iter()
-                .filter_map(|item| {
-                    let url = item.get("source_url")?.as_str()?.to_owned();
-                    let title = item
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&url)
-                        .to_owned();
-                    Some((title, url))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    result["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(source_link)
+        .collect()
 }
 
-fn collect_item(item: &Value, summary: &mut String, results: &mut Vec<Value>) {
-    match item.get("type").and_then(Value::as_str) {
-        Some("web_search_call") => collect_sources(item.get("action"), results),
-        Some("message") => collect_message(item, summary, results),
-        _ => {}
-    }
+pub(super) fn source_link(item: &Value) -> Option<(String, String)> {
+    let url = item["source_url"].as_str()?;
+    let title = item["title"].as_str().unwrap_or(url);
+    Some((title.to_owned(), url.to_owned()))
 }
 
 fn collect_sources(action: Option<&Value>, results: &mut Vec<Value>) {
@@ -157,13 +149,18 @@ fn collect_sources(action: Option<&Value>, results: &mut Vec<Value>) {
 
 fn collect_source_item(results: &mut Vec<Value>, item: &Value) {
     if let Some(url) = item.as_str() {
-        add_result(results, url, None);
+        add_result(results, url, None, false);
         return;
     }
     let Some(url) = item.get("url").and_then(Value::as_str) else {
         return;
     };
-    add_result(results, url, item.get("title").and_then(Value::as_str));
+    add_result(
+        results,
+        url,
+        item.get("title").and_then(Value::as_str),
+        false,
+    );
 }
 
 fn collect_message(item: &Value, summary: &mut String, results: &mut Vec<Value>) {
@@ -195,6 +192,7 @@ fn collect_annotations(annotations: Option<&Value>, results: &mut Vec<Value>) {
             results,
             url,
             annotation.get("title").and_then(Value::as_str),
+            true,
         );
     }
 }
@@ -210,7 +208,7 @@ fn push_text(summary: &mut String, text: &str) {
     summary.push_str(text);
 }
 
-fn add_result(results: &mut Vec<Value>, url: &str, title: Option<&str>) {
+fn add_result(results: &mut Vec<Value>, url: &str, title: Option<&str>, cited: bool) {
     if results.len() >= MAX_RESULTS {
         return;
     }
@@ -229,11 +227,12 @@ fn add_result(results: &mut Vec<Value>, url: &str, title: Option<&str>) {
         .unwrap_or(url.as_str());
     results.push(json!({
         "title": clip(title, MAX_TITLE_CHARS),
-        "source_url": url
+        "source_url": url,
+        "cited": cited
     }));
 }
 
-fn https_url(raw: &str) -> Option<String> {
+pub(super) fn https_url(raw: &str) -> Option<String> {
     let url = reqwest::Url::parse(raw.trim()).ok()?;
     if url.scheme() != "https" || url.host_str().is_none() {
         return None;
@@ -301,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn response_keeps_https_links_and_caps_them() {
+    fn response_prioritizes_citations_before_capping_https_links() {
         let payload = json!({"output": [
             {"type": "web_search_call", "action": {"type": "search", "sources": [
                 {"url": "https://example.com/a", "title": " Alpha "},
@@ -318,6 +317,7 @@ mod tests {
                 "type": "output_text",
                 "text": "  Mars looks red.  ",
                 "annotations": [
+                    {"type": "url_citation", "url": "http://example.com/invalid", "title": "Invalid"},
                     {"type": "url_citation", "url": "https://example.com/b", "title": "B"},
                     {"type": "url_citation", "url": "https://nasa.example/why", "title": "NASA"}
                 ]
@@ -328,11 +328,12 @@ mod tests {
         assert_eq!(result["summary"], "Mars looks red.");
         let results = result["results"].as_array().unwrap();
         assert_eq!(results.len(), 5);
-        assert_eq!(results[0]["title"], "Alpha");
-        assert_eq!(results[0]["source_url"], "https://example.com/a");
-        assert_eq!(results[1]["title"], "https://example.com/b");
-        assert_eq!(results[1]["source_url"], "https://example.com/b");
-        assert_eq!(results[4]["source_url"], "https://example.com/e");
+        assert_eq!(results[0]["title"], "B");
+        assert_eq!(results[0]["source_url"], "https://example.com/b");
+        assert_eq!(results[1]["title"], "NASA");
+        assert_eq!(results[1]["source_url"], "https://nasa.example/why");
+        assert_eq!(results[2]["title"], "Alpha");
+        assert_eq!(results[4]["source_url"], "https://example.com/d");
         assert!(parse_response(&json!({"output": []}), "mars").is_err());
         assert!(parse_response(&json!({}), "mars").is_err());
         let long = "x".repeat(900);
@@ -349,7 +350,26 @@ mod tests {
         .unwrap();
         assert_eq!(clipped["summary"].as_str().unwrap().chars().count(), 800);
         let sources = cited_sources(&result);
-        assert_eq!(sources[0].1, "https://example.com/a");
+        assert_eq!(sources[0].1, "https://example.com/b");
         assert_eq!(sources.len(), 5);
+    }
+
+    #[test]
+    fn response_returns_consulted_pages_without_a_message() {
+        let result = parse_response(
+            &json!({"output": [{"type": "web_search_call", "action": {"sources": [
+                "http://example.com/invalid", "https://example.com/page"
+            ]}}]}),
+            "mars",
+        )
+        .unwrap();
+        assert_eq!(result["summary"], "");
+        assert_eq!(
+            cited_sources(&result),
+            [(
+                "https://example.com/page".into(),
+                "https://example.com/page".into()
+            )]
+        );
     }
 }

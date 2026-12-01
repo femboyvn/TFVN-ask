@@ -1,6 +1,7 @@
 //! Research notes from two web searches on the chat endpoint.
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 const MAX_QUESTION_CHARS: usize = 300;
 const MAX_CITED: usize = 8;
@@ -47,14 +48,21 @@ pub fn merge(question: &str, outcomes: [Result<Value, String>; 2]) -> Result<Val
 }
 
 pub fn cited_sources(result: &Value) -> Vec<(String, String)> {
-    let mut cited = Vec::new();
-    let Some(findings) = result.get("findings").and_then(Value::as_array) else {
-        return cited;
-    };
-    for finding in findings {
-        push_finding_sources(finding, &mut cited);
-    }
-    cited
+    let mut items: Vec<_> = result["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|finding| finding["results"].as_array())
+        .flatten()
+        .collect();
+    items.sort_by_key(|item| item["cited"] != true);
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter_map(crate::web_search::source_link)
+        .filter(|(_, url)| seen.insert(url.clone()))
+        .take(MAX_CITED)
+        .collect()
 }
 
 fn parse_question(arguments: &Value) -> Result<String, String> {
@@ -125,24 +133,9 @@ fn https_results(results: Option<&Value>) -> Vec<Value> {
 }
 
 fn https_result(item: &Value) -> Option<Value> {
-    let url = item.get("source_url").and_then(Value::as_str)?;
-    if !url.starts_with("https://") {
-        return None;
-    }
-    let title = item.get("title").and_then(Value::as_str).unwrap_or(url);
-    Some(json!({ "title": title, "source_url": url }))
-}
-
-fn push_finding_sources(finding: &Value, cited: &mut Vec<(String, String)>) {
-    for source in crate::web_search::cited_sources(finding) {
-        if cited.len() >= MAX_CITED {
-            return;
-        }
-        if cited.iter().any(|(_, url)| url == &source.1) {
-            continue;
-        }
-        cited.push(source);
-    }
+    let url = crate::web_search::https_url(item["source_url"].as_str()?)?;
+    let title = item["title"].as_str().unwrap_or(&url);
+    Some(json!({ "title": title, "source_url": url, "cited": item["cited"] == true }))
 }
 
 #[cfg(test)]
@@ -255,6 +248,36 @@ mod tests {
         assert_eq!(cited[0].1, "https://example.com/0");
         assert_eq!(cited[7].1, "https://example.com/7");
         assert!(cited.iter().all(|(_, url)| url != "https://example.com/8"));
+    }
+
+    #[test]
+    fn research_prioritizes_citations_from_both_searches_before_the_footer_limit() {
+        let first = searched(
+            "first",
+            &[
+                "https://example.com/a",
+                "https://example.com/b",
+                "https://example.com/c",
+                "https://example.com/d",
+                "https://example.com/shared",
+            ],
+        );
+        let annotations: Vec<_> = ["shared", "one", "two", "three", "four"]
+            .into_iter()
+            .map(|path| json!({"type": "url_citation", "title": path, "url": format!("https://example.com/{path}")}))
+            .collect();
+        let second = crate::web_search::parse_response(
+            &json!({"output": [{"type": "message", "content": [{
+                "type": "output_text", "text": "Second finding", "annotations": annotations
+            }]}]}),
+            "second",
+        );
+        let merged = merge("both", [Ok(first), second]).unwrap();
+        let sources = cited_sources(&merged);
+        assert_eq!(sources.len(), 8);
+        let titles: Vec<_> = sources.iter().map(|(title, _)| title.as_str()).collect();
+        assert_eq!(&titles[..5], ["shared", "one", "two", "three", "four"]);
+        assert_eq!(titles[7], "https://example.com/c");
     }
 
     #[test]

@@ -54,6 +54,9 @@ pub struct Job {
     pub minute: u8,
     pub utc_offset_minutes: i32,
     pub repeat: Repeat,
+    /// Requested one-time occurrence, retained when next_unix moves to a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    once_unix: Option<i64>,
     pub next_unix: i64,
     #[serde(default)]
     pub failures: u32,
@@ -384,6 +387,7 @@ fn job_from(id: u64, owner: Owner, draft: &Draft) -> Job {
         minute: draft.minute,
         utc_offset_minutes: draft.utc_offset_minutes,
         repeat: draft.repeat,
+        once_unix: (draft.repeat == Repeat::Once).then_some(draft.next_unix),
         next_unix: draft.next_unix,
         failures: 0,
         lease_unix: None,
@@ -493,7 +497,7 @@ fn same_request(job: &Job, owner: Owner, draft: &Draft) -> bool {
         && job.hour == draft.hour
         && job.minute == draft.minute
         && job.utc_offset_minutes == draft.utc_offset_minutes
-        && job.repeat == draft.repeat
+        && same_occurrence(job, draft.repeat, Some(draft.next_unix))
 }
 
 fn same_identity(left: &Job, right: &Job) -> bool {
@@ -504,7 +508,13 @@ fn same_identity(left: &Job, right: &Job) -> bool {
         && left.hour == right.hour
         && left.minute == right.minute
         && left.utc_offset_minutes == right.utc_offset_minutes
-        && left.repeat == right.repeat
+        && same_occurrence(left, right.repeat, right.once_unix)
+}
+
+fn same_occurrence(existing: &Job, repeat: Repeat, requested_unix: Option<i64>) -> bool {
+    existing.repeat == repeat
+        && (repeat == Repeat::Daily
+            || (requested_unix.is_some() && existing.once_unix == requested_unix))
 }
 
 fn accepted_job(job: &Job, replaced: bool, offset_from_request: bool) -> Value {
@@ -887,7 +897,11 @@ fn load_file(path: &Path) -> (u64, Vec<Job>) {
 }
 
 fn job_from_row(row: &Value) -> Option<Job> {
-    let job = serde_json::from_value::<Job>(row.clone()).ok()?;
+    let mut job = serde_json::from_value::<Job>(row.clone()).ok()?;
+    // On legacy rows next_unix still holds the requested time until the first retry.
+    if job.repeat == Repeat::Once && job.once_unix.is_none() && job.failures == 0 {
+        job.once_unix = Some(job.next_unix);
+    }
     if job.id == 0
         || job.guild_id == 0
         || job.channel_id == 0
@@ -957,6 +971,122 @@ mod tests {
             "time": time,
             "repeat": repeat
         })
+    }
+
+    fn dated_reminder(date: &str, now: i64) -> ToolRequest {
+        let mut args = reminder("stretch", "09:00", "once");
+        args["date"] = json!(date);
+        parse_tool("schedule_create", &args, 420, now).unwrap()
+    }
+
+    #[test]
+    fn one_time_reminders_keep_separate_dates_and_reuse_the_same_date() {
+        let (mut store, path) = temp_store();
+        let now = local_unix(2026, Month::November, 15, 8, 0, 420);
+        let mut ops = Vec::new();
+        let today = store
+            .stage(
+                parse_tool(
+                    "schedule_create",
+                    &reminder("stretch", "09:00", "once"),
+                    420,
+                    now,
+                )
+                .unwrap(),
+                owner(),
+                &mut ops,
+            )
+            .unwrap();
+        let tomorrow = store
+            .stage(dated_reminder("2026-11-16", now), owner(), &mut ops)
+            .unwrap();
+        assert_eq!(tomorrow["replaced"], false);
+        assert_ne!(today["id"], tomorrow["id"]);
+        let again = store
+            .stage(dated_reminder("2026-11-15", now), owner(), &mut ops)
+            .unwrap();
+        assert_eq!(again["replaced"], true);
+        assert_eq!(again["id"], today["id"]);
+        store.apply(&ops).unwrap();
+
+        let mut reopened = Store::open(path.clone());
+        let due = reopened
+            .claim_due(local_unix(2026, Month::November, 15, 9, 0, 420))
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, today["id"].as_u64().unwrap());
+        let again = reopened
+            .stage(dated_reminder("2026-11-16", now), owner(), &mut Vec::new())
+            .unwrap();
+        assert_eq!(again["replaced"], true);
+        assert_eq!(again["id"], tomorrow["id"]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn separately_staged_requests_merge_only_the_same_one_time_occurrence() {
+        let (mut store, path) = temp_store();
+        let now = local_unix(2026, Month::November, 15, 8, 0, 420);
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let mut duplicate = Vec::new();
+        let today = store
+            .stage(dated_reminder("2026-11-15", now), owner(), &mut first)
+            .unwrap();
+        let tomorrow = store
+            .stage(dated_reminder("2026-11-16", now), owner(), &mut second)
+            .unwrap();
+        store
+            .stage(dated_reminder("2026-11-15", now), owner(), &mut duplicate)
+            .unwrap();
+        store.apply(&first).unwrap();
+        store.apply(&second).unwrap();
+        store.apply(&duplicate).unwrap();
+        let listed = store.list_for(owner(), &[]).unwrap();
+        let jobs = listed["schedules"].as_array().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0]["id"], today["id"]);
+        assert_eq!(jobs[1]["id"], tomorrow["id"]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_one_time_reminder_keeps_its_date_when_delivery_is_retried() {
+        let (_, path) = temp_store();
+        let today = local_unix(2026, Month::November, 15, 9, 0, 420);
+        let tomorrow = local_unix(2026, Month::November, 16, 9, 0, 420);
+        let legacy = json!({"jobs": [{
+            "id": 7, "guild_id": 10, "channel_id": 20, "user_id": 30,
+            "kind": "reminder", "text": "stretch", "hour": 9, "minute": 0,
+            "utc_offset_minutes": 420, "repeat": "once", "next_unix": today
+        }]});
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut store = Store::open(path.clone());
+        let again = store
+            .stage(
+                dated_reminder("2026-11-15", today - 1),
+                owner(),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(again["replaced"], true);
+        assert_eq!(again["id"], 7);
+
+        let late = tomorrow - RETRY_SECONDS;
+        let due = store.claim_due(late).unwrap();
+        store
+            .finish_fire(7, due[0].lease_unix.unwrap(), late, false)
+            .unwrap();
+        let mut reopened = Store::open(path.clone());
+        assert_eq!(reopened.jobs[0].next_unix, tomorrow);
+        let mut ops = Vec::new();
+        let next = reopened
+            .stage(dated_reminder("2026-11-16", late), owner(), &mut ops)
+            .unwrap();
+        assert_eq!(next["replaced"], false);
+        reopened.apply(&ops).unwrap();
+        assert_eq!(reopened.claim_due(tomorrow).unwrap().len(), 2);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1062,7 +1192,7 @@ mod tests {
                     "schedule_create",
                     &json!({"kind":"prompt","text":"a short briefing about the news","time":"09:00","repeat":"daily","utc_offset":"+07:00"}),
                     0,
-                    now,
+                    local_unix(2026, Month::November, 16, 8, 0, 420),
                 )
                 .unwrap(),
                 owner(),
@@ -1071,6 +1201,7 @@ mod tests {
             .unwrap();
         assert_eq!(again["replaced"], true);
         assert_eq!(again["id"], created["id"]);
+        assert_ne!(again["next_unix"], created["next_unix"]);
         store.apply(&ops).unwrap();
         let listed = store.list_for(owner(), &[]).unwrap();
         assert_eq!(listed["schedules"].as_array().unwrap().len(), 1);

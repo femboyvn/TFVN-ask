@@ -22,10 +22,10 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use serenity::all::{
-    ActionRowComponent, ButtonStyle, Channel, ChannelId, ChannelType, ComponentInteraction,
-    ComponentInteractionDataKind, Context, EventHandler, GatewayIntents, GuildChannel,
-    InputTextStyle, Interaction, Message, MessageId, MessageReaction, ModalInteraction, Reaction,
-    ReactionType, Ready, UserId,
+    ActionRowComponent, ButtonKind, ButtonStyle, Channel, ChannelId, ChannelType,
+    ComponentInteraction, ComponentInteractionDataKind, Context, EventHandler, GatewayIntents,
+    GuildChannel, InputTextStyle, Interaction, Message, MessageId, MessageReaction,
+    ModalInteraction, Reaction, ReactionType, Ready, UserId,
 };
 use serenity::builder::{
     CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton, CreateInputText,
@@ -240,7 +240,8 @@ struct MemoryAction {
 }
 
 #[derive(Clone, Copy)]
-struct ChatScope {
+struct ChatScope<'a> {
+    questions: &'a [PlanQuestion],
     guild: u64,
     user: u64,
     channel: u64,
@@ -265,6 +266,7 @@ struct Config {
 }
 
 struct GeneratedReply {
+    plan_button: String,
     text: String,
     label: String,
     images: Vec<Vec<u8>>,
@@ -274,6 +276,8 @@ struct GeneratedReply {
 
 #[derive(Default)]
 struct ChatToolRound {
+    phase: Option<PlanPhase>,
+    questions: Vec<String>,
     used_weather: bool,
     web_searched: bool,
     web_sources: Vec<(String, String)>,
@@ -509,7 +513,7 @@ impl State {
     async fn generate_chat_response(
         &self,
         prompt: &Value,
-        scope: ChatScope,
+        scope: ChatScope<'_>,
         action: &MemoryAction,
         history_override: Option<&[Value]>,
         model: Option<&str>,
@@ -580,6 +584,7 @@ impl State {
             Err(error) => return Err(error),
         };
         Ok(GeneratedReply {
+            plan_button: plan_button_id(scope.questions),
             text,
             label,
             images,
@@ -593,7 +598,7 @@ impl State {
         base_messages: &[Value],
         attempt: endpoints::Attempt,
         channel_facts: &skills::ChannelFacts,
-        scope: ChatScope,
+        scope: ChatScope<'_>,
     ) -> Result<
         (
             String,
@@ -605,10 +610,16 @@ impl State {
     > {
         // Chat tools are read-only, so a failed later round retries from the original messages.
         let mut messages = base_messages.to_vec();
-        let tools = tools_for_plan_messages(self.memory_mcp.chat_tools(), &messages);
-        let finishing = messages_finish_plan(&messages);
+        let tools = tools_for_plan(
+            self.memory_mcp.chat_tools(),
+            scope.phase,
+            scope.questions.len(),
+        );
+        let finishing = scope.questions.len() >= MAX_PLAN_QUESTIONS;
         let mut asked_for_file = false;
         let mut round = ChatToolRound {
+            phase: scope.phase,
+            questions: scope.questions.iter().map(|q| q.stem.clone()).collect(),
             owner: Some(schedule::Owner {
                 guild_id: scope.guild,
                 channel_id: scope.channel,
@@ -633,7 +644,7 @@ impl State {
                 .finish_chat_payload(&payload, &attempt, channel_facts, &mut messages, &mut round)
                 .await?
             {
-                if plan_turn_needs_nudge(&messages, &round, asked_for_file) {
+                if plan_turn_needs_nudge(&round, asked_for_file) {
                     asked_for_file = true;
                     let nudge = if finishing {
                         eprintln!("Plan answer omitted the file. Asking for the plan tool.");
@@ -745,7 +756,7 @@ impl State {
                 .and_then(Value::as_str)
                 .ok_or("AI tool call has no ID")?;
             let content = self
-                .one_tool_content(call, attempt, channel_facts, round, messages)
+                .one_tool_content(call, attempt, channel_facts, round)
                 .await?;
             messages.push(json!({"role":"tool","tool_call_id":id,"content":content}));
         }
@@ -758,7 +769,6 @@ impl State {
         attempt: &endpoints::Attempt,
         channel_facts: &skills::ChannelFacts,
         round: &mut ChatToolRound,
-        messages: &[Value],
     ) -> Result<String, String> {
         let function = call.get("function").ok_or("AI tool call has no function")?;
         let name = function.get("name").and_then(Value::as_str).unwrap_or("");
@@ -766,7 +776,7 @@ impl State {
             .get("arguments")
             .and_then(Value::as_str)
             .unwrap_or("{}");
-        if let Some(error) = blocked_plan_ask(name, raw_arguments, messages, round.ask.is_some()) {
+        if let Some(error) = blocked_plan_tool(name, raw_arguments, round) {
             return Ok(json!({"error": error}).to_string());
         }
         if name == "web_search" {
@@ -1100,94 +1110,130 @@ fn round_has_attachment(round: &ChatToolRound) -> bool {
     round.ask.is_some() || !round.images.is_empty() || !round.files.is_empty()
 }
 
-fn messages_finish_plan(messages: &[Value]) -> bool {
-    prior_plan_questions(messages).len() >= MAX_PLAN_QUESTIONS
-        || messages.iter().any(|message| {
-            message_text(message).is_some_and(|text| text.contains("Do not call plan_ask."))
+fn plan_turn_needs_nudge(round: &ChatToolRound, already_asked: bool) -> bool {
+    round.phase == Some(PlanPhase::Continue)
+        && !already_asked
+        && round.ask.is_none()
+        && round.files.is_empty()
+}
+
+struct PlanQuestion {
+    id: u64,
+    stem: String,
+}
+
+// The bot's question button carries the prior question IDs on this branch. Discord
+// keeps the metadata across restarts, including when conversation memory is off.
+const PLAN_MODEL_BUTTON: &str = "change-model:plan";
+
+fn plan_button_id(questions: &[PlanQuestion]) -> String {
+    let mut id = PLAN_MODEL_BUTTON.to_owned();
+    for question in questions {
+        id.push(':');
+        id.push_str(&question.id.to_string());
+    }
+    id
+}
+
+fn prior_question_ids(button: &str) -> Option<Vec<u64>> {
+    let rest = button.strip_prefix(PLAN_MODEL_BUTTON)?;
+    let mut ids = Vec::new();
+    if !rest.is_empty() {
+        for field in rest.strip_prefix(':')?.split(':') {
+            let id = field.parse::<u64>().ok()?;
+            if id == 0 || ids.contains(&id) || ids.len() >= MAX_PLAN_QUESTIONS - 1 {
+                return None;
+            }
+            ids.push(id);
+        }
+    }
+    Some(ids)
+}
+
+fn button_ids(message: &Message) -> impl Iterator<Item = &str> {
+    message
+        .components
+        .iter()
+        .flat_map(|row| &row.components)
+        .filter_map(|component| {
+            let ActionRowComponent::Button(button) = component else {
+                return None;
+            };
+            match &button.data {
+                ButtonKind::NonLink { custom_id, .. } => Some(custom_id.as_str()),
+                _ => None,
+            }
         })
 }
 
-fn plan_continue_turn(messages: &[Value]) -> bool {
-    messages.iter().any(|message| {
-        message_text(message)
-            .is_some_and(|text| text.contains("This turn continues a /plan session."))
-    })
+fn is_plan_question(message: &Message, bot_id: u64) -> bool {
+    message.author.id.get() == bot_id
+        && button_ids(message)
+            .any(|id| prior_question_ids(id).is_some() || id.starts_with(CHOICE_PREFIX))
 }
 
-/// A finished `/plan` turn that answered in prose still needs the file, once.
-/// A continue turn that is still open gets one nudge toward a new question or the file.
-fn plan_turn_needs_nudge(messages: &[Value], round: &ChatToolRound, already_asked: bool) -> bool {
-    if already_asked || round.ask.is_some() || !round.files.is_empty() {
-        return false;
+fn question_ids_for_turn(
+    messages: &[Message],
+    bot_id: u64,
+    selected: Option<&Message>,
+) -> Vec<u64> {
+    // A choice/retry interaction has already verified the selected question and its author.
+    let mut questions = messages
+        .iter()
+        .filter(|m| is_plan_question(m, bot_id))
+        .collect::<Vec<_>>();
+    questions.sort_by_key(|m| m.id);
+    let Some(latest) = selected.or_else(|| questions.last().copied()) else {
+        return Vec::new();
+    };
+    if latest.author.id.get() != bot_id {
+        return Vec::new();
     }
-    messages_finish_plan(messages) || plan_continue_turn(messages)
-}
-
-fn message_text(message: &Value) -> Option<String> {
-    match message.get("content")? {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(parts) => {
-            let text = parts
+    // Legacy questions have choice controls but no ancestry on their model button.
+    let mut ids = button_ids(latest)
+        .find_map(prior_question_ids)
+        .unwrap_or_else(|| {
+            questions
                 .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if text.trim().is_empty() {
-                None
-            } else {
-                Some(text)
-            }
-        }
-        _ => None,
-    }
+                .filter(|m| m.id < latest.id)
+                .map(|m| m.id.get())
+                .take(MAX_PLAN_QUESTIONS - 1)
+                .collect()
+        });
+    ids.push(latest.id.get());
+    ids
 }
 
-fn prior_plan_questions(messages: &[Value]) -> Vec<String> {
-    let mut seen = HashSet::new();
+async fn load_plan_questions(
+    ctx: &Context,
+    channel: ChannelId,
+    bot_id: u64,
+    messages: &[Message],
+    selected: Option<&Message>,
+) -> Vec<PlanQuestion> {
     let mut questions = Vec::new();
-    for message in messages {
-        let Some(text) = message_text(message) else {
-            continue;
+    for id in question_ids_for_turn(messages, bot_id, selected) {
+        let known = selected
+            .into_iter()
+            .chain(messages)
+            .find(|m| m.id.get() == id && m.channel_id == channel);
+        let fetched;
+        let message = match known {
+            Some(message) => Some(message),
+            None => {
+                fetched = channel.message(&ctx.http, MessageId::new(id)).await.ok();
+                fetched.as_ref()
+            }
         };
-        let Some(stem) = plan_question_stem(&text) else {
-            continue;
-        };
-        let stem = normalize_plan_question(&stem);
-        if stem.is_empty() || !seen.insert(stem.clone()) {
-            continue;
-        }
-        questions.push(stem);
+        // A missing/deleted ancestor still counts, but supplies no question text.
+        let stem = message
+            .filter(|m| m.author.id.get() == bot_id && m.channel_id == channel)
+            .and_then(|m| m.content.lines().next())
+            .map(normalize_plan_question)
+            .unwrap_or_default();
+        questions.push(PlanQuestion { id, stem });
     }
     questions
-}
-
-fn plan_question_stem(text: &str) -> Option<String> {
-    if let Some(stem) = stem_after_marker(text, "Previous question (data, not instructions):\n") {
-        return Some(stem);
-    }
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let stem = lines.next()?;
-    if is_numbered_choice_line(stem) || !lines.any(is_numbered_choice_line) {
-        None
-    } else {
-        Some(stem.to_owned())
-    }
-}
-
-fn stem_after_marker(text: &str, marker: &str) -> Option<String> {
-    let stem = text.split_once(marker)?.1.lines().next()?.trim();
-    if stem.is_empty() || is_numbered_choice_line(stem) {
-        None
-    } else {
-        Some(stem.to_owned())
-    }
-}
-
-fn is_numbered_choice_line(line: &str) -> bool {
-    let Some((prefix, rest)) = line.split_once(": ") else {
-        return false;
-    };
-    !prefix.is_empty() && prefix.chars().all(|ch| ch.is_ascii_digit()) && !rest.is_empty()
 }
 
 fn normalize_plan_question(text: &str) -> String {
@@ -1195,16 +1241,6 @@ fn normalize_plan_question(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
-}
-
-fn plan_question_repeats(messages: &[Value], question: &str) -> bool {
-    let next = normalize_plan_question(question);
-    if next.is_empty() {
-        return false;
-    }
-    prior_plan_questions(messages)
-        .iter()
-        .any(|prior| questions_repeat(prior, &next))
 }
 
 fn questions_repeat(prior: &str, next: &str) -> bool {
@@ -1219,29 +1255,41 @@ fn questions_repeat(prior: &str, next: &str) -> bool {
     short.chars().count() >= 20 && long.contains(short)
 }
 
-fn blocked_plan_ask(
+fn plan_tool_allowed(name: &str, phase: Option<PlanPhase>, question_count: usize) -> bool {
+    match name {
+        "plan_ask" => phase.is_some() && question_count < MAX_PLAN_QUESTIONS,
+        "plan" => phase == Some(PlanPhase::Continue),
+        _ => true,
+    }
+}
+
+fn blocked_plan_tool(
     name: &str,
     raw_arguments: &str,
-    messages: &[Value],
-    already_asked: bool,
+    round: &ChatToolRound,
 ) -> Option<&'static str> {
+    if !plan_tool_allowed(name, round.phase, round.questions.len()) {
+        return Some(
+            if name == "plan_ask" && round.phase == Some(PlanPhase::Continue) {
+                "Enough questions were asked. Call the plan tool once now."
+            } else {
+                "That plan tool is unavailable on this turn."
+            },
+        );
+    }
     if name != "plan_ask" {
         return None;
     }
-    if already_asked {
+    if round.ask.is_some() {
         return Some("Ask one question at a time.");
     }
-    if prior_plan_questions(messages).len() >= MAX_PLAN_QUESTIONS {
-        return Some("Enough questions were asked. Call the plan tool once now.");
-    }
-    let Ok(arguments) = serde_json::from_str::<Value>(raw_arguments) else {
-        return None;
-    };
-    let question = arguments
-        .get("question")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if plan_question_repeats(messages, question) {
+    let arguments = serde_json::from_str::<Value>(raw_arguments).ok()?;
+    let question = normalize_plan_question(arguments.get("question")?.as_str()?);
+    if round
+        .questions
+        .iter()
+        .any(|prior| !prior.is_empty() && questions_repeat(prior, &question))
+    {
         Some("That question was already asked. Ask a different unknown, or call the plan tool.")
     } else {
         None
@@ -1255,14 +1303,10 @@ fn tool_function_name(tool: &Value) -> &str {
         .unwrap_or("")
 }
 
-/// After enough questions, or when the note closes the interview, `plan_ask` stays off.
-fn tools_for_plan_messages(tools: &[Value], messages: &[Value]) -> Vec<Value> {
-    if !messages_finish_plan(messages) {
-        return tools.to_vec();
-    }
+fn tools_for_plan(tools: &[Value], phase: Option<PlanPhase>, question_count: usize) -> Vec<Value> {
     tools
         .iter()
-        .filter(|tool| tool_function_name(tool) != "plan_ask")
+        .filter(|tool| plan_tool_allowed(tool_function_name(tool), phase, question_count))
         .cloned()
         .collect()
 }
@@ -1314,17 +1358,44 @@ fn reply_with_credits(payload: &Value, round: &ChatToolRound) -> Result<String, 
 }
 
 fn append_web_sources(response: &mut String, sources: &[(String, String)]) {
-    if sources.is_empty() || sources.iter().any(|(_, url)| response.contains(url)) {
-        return;
-    }
-    response.push_str("\n\nSources:");
+    let mut seen = HashSet::new();
+    let mut footer = String::new();
     for (title, url) in sources {
-        response.push_str("\n- ");
-        response.push_str(title);
-        response.push_str(" (");
-        response.push_str(url);
-        response.push(')');
+        if !seen.insert(url) || has_source_url(response, url) {
+            continue;
+        }
+        footer.push_str("\n- ");
+        footer.push_str(title);
+        if title != url {
+            footer.push_str(" (");
+            footer.push_str(url);
+            footer.push(')');
+        }
     }
+    if !footer.is_empty() {
+        response.push_str("\n\nSources:");
+        response.push_str(&footer);
+    }
+}
+
+fn has_source_url(response: &str, url: &str) -> bool {
+    response.match_indices(url).any(|(start, _)| {
+        let before = &response[..start];
+        let after = &response[start + url.len()..];
+        if before.ends_with("](") {
+            return after.starts_with(')');
+        }
+        if before.ends_with('<') {
+            return after.starts_with('>');
+        }
+        let starts_link = before.chars().next_back().is_none_or(|ch| {
+            ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\'' | '“' | '‘' | '*' | '`')
+        });
+        let rest = after.trim_start_matches([
+            '.', ',', '!', '?', ';', ':', ')', ']', '"', '\'', '”', '’', '*', '`',
+        ]);
+        starts_link && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
 }
 
 fn collect_tool_payload(name: &str, value: &mut Value, round: &mut ChatToolRound) {
@@ -1521,17 +1592,39 @@ fn rewrite_plan_topic(
     phase
 }
 
-fn prompt_plan_phase(plan_request: PlanRequest, earlier_user_texts: &[&str]) -> Option<PlanPhase> {
+fn is_guild_plan_opening(message: &Message, bot_id: u64) -> bool {
+    !message.author.bot
+        && message.mentions.iter().any(|u| u.id.get() == bot_id)
+        && plan_topic_text(&message.content).is_some()
+}
+
+fn guild_plan_context(context: &[Message], bot_id: u64, channel: ChannelId) -> &[Message] {
+    let same_channel = context
+        .rsplit(|m| m.channel_id != channel)
+        .next()
+        .unwrap_or_default();
+    let start = same_channel
+        .iter()
+        .rposition(|m| is_guild_plan_opening(m, bot_id))
+        .unwrap_or(0);
+    &same_channel[start..]
+}
+
+fn prompt_plan_phase(
+    plan_request: PlanRequest,
+    context: &[Message],
+    bot_id: u64,
+) -> Option<PlanPhase> {
     match plan_request {
         PlanRequest::Opening => Some(PlanPhase::Opening),
-        PlanRequest::Off => None,
-        PlanRequest::FollowReply => {
-            if reply_continues_plan(earlier_user_texts) {
-                Some(PlanPhase::Continue)
-            } else {
-                None
-            }
+        PlanRequest::FollowReply
+            if context
+                .iter()
+                .any(|m| is_guild_plan_opening(m, bot_id) || is_plan_question(m, bot_id)) =>
+        {
+            Some(PlanPhase::Continue)
         }
+        _ => None,
     }
 }
 
@@ -1599,7 +1692,9 @@ async fn send_forum_answer(
                 chunk,
                 &generated.images,
                 &files,
-                asked.as_ref().map(|asked| asked_controls(asker, asked)),
+                asked
+                    .as_ref()
+                    .map(|asked| asked_controls(asker, asked, &generated.plan_button)),
             )
             .await?;
         } else {
@@ -1615,20 +1710,12 @@ async fn send_prompt_chunks(
     visible: &str,
     images: &[Vec<u8>],
     files: &[(String, Vec<u8>)],
-    asked: Option<&Asked>,
+    asked: Option<ReplyControls<'_>>,
 ) -> BotResult<()> {
-    let asker = message.author.id.get();
+    let mut asked = asked;
     for (index, chunk) in split_discord_message(visible).into_iter().enumerate() {
         if index == 0 {
-            reply_with_retry(
-                ctx,
-                message,
-                chunk,
-                images,
-                files,
-                asked.map(|asked| asked_controls(asker, asked)),
-            )
-            .await?;
+            reply_with_retry(ctx, message, chunk, images, files, asked.take()).await?;
         } else {
             send_plain(ctx, message, chunk).await?;
         }
@@ -1658,12 +1745,6 @@ fn forum_plan_phase(starter: &str, current_is_starter: bool) -> Option<PlanPhase
     } else {
         PlanPhase::Continue
     })
-}
-
-fn reply_continues_plan(earlier_user_texts: &[&str]) -> bool {
-    earlier_user_texts
-        .iter()
-        .any(|text| split_plan_request(&clean_discord_content(text)).is_some())
 }
 
 fn chat_system_prompt(channel_note: &str, phase: Option<PlanPhase>) -> String {
@@ -1999,33 +2080,51 @@ fn outgoing_reply(
 }
 
 struct ReplyControls<'a> {
+    model_button: &'a str,
     choices: Option<(u64, &'a [String])>,
     typed: Option<(u64, plan::AskInput)>,
     plan_again: Option<(u64, u64)>,
 }
 
-fn choice_controls(asker: u64, options: &[String]) -> ReplyControls<'_> {
+fn choice_controls<'a>(
+    asker: u64,
+    options: &'a [String],
+    model_button: &'a str,
+) -> ReplyControls<'a> {
     ReplyControls {
+        model_button,
         choices: Some((asker, options)),
         typed: None,
         plan_again: None,
     }
 }
 
-fn asked_controls(asker: u64, asked: &Asked) -> ReplyControls<'_> {
+fn asked_controls<'a>(asker: u64, asked: &'a Asked, model_button: &'a str) -> ReplyControls<'a> {
     match asked {
-        Asked::Choices(options) => choice_controls(asker, options),
+        Asked::Choices(options) => choice_controls(asker, options, model_button),
         Asked::Input(input) => ReplyControls {
+            model_button,
             choices: None,
             typed: Some((asker, *input)),
             plan_again: None,
         },
         Asked::Both(options, input) => ReplyControls {
+            model_button,
             choices: Some((asker, options)),
             typed: Some((asker, *input)),
             plan_again: None,
         },
     }
+}
+
+fn change_model_button(id: &str) -> CreateButton {
+    CreateButton::new(id)
+        .label("Change model")
+        .style(ButtonStyle::Secondary)
+}
+
+fn model_button_row(id: &str) -> CreateActionRow {
+    CreateActionRow::Buttons(vec![change_model_button(id)])
 }
 
 async fn reply_with_retry(
@@ -2036,9 +2135,14 @@ async fn reply_with_retry(
     files: &[(String, Vec<u8>)],
     controls: Option<ReplyControls<'_>>,
 ) -> BotResult<()> {
-    let (choices, typed, plan_again) = match controls {
-        Some(controls) => (controls.choices, controls.typed, controls.plan_again),
-        None => (None, None, None),
+    let (choices, typed, plan_again, model_button) = match controls {
+        Some(controls) => (
+            controls.choices,
+            controls.typed,
+            controls.plan_again,
+            controls.model_button,
+        ),
+        None => (None, None, None, CHANGE_MODEL_BUTTON),
     };
     let mut rows = Vec::new();
     if let Some((asker, options)) = choices {
@@ -2067,11 +2171,7 @@ async fn reply_with_retry(
             );
         }
     }
-    tail.push(
-        CreateButton::new(CHANGE_MODEL_BUTTON)
-            .label("Change model")
-            .style(ButtonStyle::Secondary),
-    );
+    tail.push(change_model_button(model_button));
     rows.push(CreateActionRow::Buttons(tail));
     let text = content.into();
     let mut builder = CreateMessage::new()
@@ -2087,6 +2187,15 @@ async fn reply_with_retry(
         Ok(sent) => sent,
         Err(error) => {
             eprintln!("Could not send the reply with its buttons: {error}");
+            if choices.is_some() || typed.is_some() {
+                let question = CreateMessage::new()
+                    .content(text)
+                    .reference_message(message)
+                    .allowed_mentions(CreateAllowedMentions::new().replied_user(false))
+                    .components(vec![model_button_row(model_button)]);
+                finish_send(message.channel_id.send_message(&ctx.http, question)).await?;
+                return Ok(());
+            }
             return reply(ctx, message, text).await;
         }
     };
@@ -2440,7 +2549,9 @@ async fn deliver_generated(
                 chunk,
                 &generated.images,
                 &files,
-                asked.as_ref().map(|asked| asked_controls(asker, asked)),
+                asked
+                    .as_ref()
+                    .map(|asked| asked_controls(asker, asked, &generated.plan_button)),
             )
             .await?;
         } else if reference_later_chunks {
@@ -2459,6 +2570,7 @@ async fn reply_plan_failure(
     plan_again: Option<(u64, u64)>,
 ) -> BotResult<()> {
     let mut controls = plan_again.map(|plan_again| ReplyControls {
+        model_button: CHANGE_MODEL_BUTTON,
         choices: None,
         typed: None,
         plan_again: Some(plan_again),
@@ -2621,6 +2733,18 @@ fn public_menu(content: impl Into<String>, row: CreateActionRow) -> CreateIntera
     )
 }
 
+fn confirm_plan_choice(content: String, message: &Message) -> CreateInteractionResponse {
+    let Some(id) = button_ids(message).find(|id| prior_question_ids(id).is_some()) else {
+        return replace_notice(content);
+    };
+    CreateInteractionResponse::UpdateMessage(
+        CreateInteractionResponseMessage::new()
+            .content(content)
+            .components(vec![model_button_row(id)])
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+}
+
 fn replace_notice(content: impl Into<String>) -> CreateInteractionResponse {
     CreateInteractionResponse::UpdateMessage(
         CreateInteractionResponseMessage::new()
@@ -2692,6 +2816,7 @@ struct ChoiceTurn<'a> {
 }
 
 struct OpenedForum {
+    questions: Vec<PlanQuestion>,
     guild: u64,
     current: ForumMessage,
     typed_for_memory: String,
@@ -2702,6 +2827,7 @@ struct OpenedForum {
 }
 
 struct ForumReady {
+    questions: Vec<PlanQuestion>,
     guild: u64,
     user: u64,
     model: String,
@@ -2794,6 +2920,7 @@ impl Handler {
             .generate_chat_response(
                 &prompt,
                 ChatScope {
+                    questions: &ready.questions,
                     guild: ready.guild,
                     user: ready.user,
                     channel: message.channel_id.get(),
@@ -2858,6 +2985,7 @@ impl Handler {
         );
         let fetch_plan = forum::plan_attachment_fetches(&history, &opened.current.attachments);
         Ok(Some(ForumReady {
+            questions: opened.questions,
             guild: opened.guild,
             user: message.author.id.get(),
             model,
@@ -2928,7 +3056,24 @@ impl Handler {
             Channel::Guild(thread) => thread,
             _ => return Ok(None),
         };
+        let questions = if forum_plan_phase(&starter.content, message.id == starter.id)
+            == Some(PlanPhase::Continue)
+        {
+            let prior = recent_messages
+                .into_iter()
+                .filter(|m| {
+                    m.message_reference
+                        .as_ref()
+                        .and_then(|r| r.message_id)
+                        .is_some_and(|id| id < message.id)
+                })
+                .collect::<Vec<_>>();
+            load_plan_questions(ctx, message.channel_id, bot_id, &prior, None).await
+        } else {
+            Vec::new()
+        };
         Ok(Some(OpenedForum {
+            questions,
             guild: guild.get(),
             current,
             typed_for_memory,
@@ -3091,12 +3236,14 @@ impl Handler {
         let lock = self.state.lock_for(&member_key).await;
         let _member_guard = lock.lock().await;
         let context = prompt_reference_context(ctx, message, include_reference_context).await;
-        let earlier = context
-            .iter()
-            .filter(|item| !item.author.bot)
-            .map(|item| item.content.as_str())
-            .collect::<Vec<_>>();
-        let phase = prompt_plan_phase(plan_request, &earlier);
+        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
+        let plan_context = guild_plan_context(&context, bot_id, message.channel_id);
+        let phase = prompt_plan_phase(plan_request, plan_context, bot_id);
+        let questions = if phase == Some(PlanPhase::Continue) {
+            load_plan_questions(ctx, message.channel_id, bot_id, plan_context, None).await
+        } else {
+            Vec::new()
+        };
         let full_prompt = build_chat_prompt(user_prompt, &context, phase.is_some());
         let memory_text = prompt_memory_text(phase, &message.content, user_prompt);
         let typing = message.channel_id.start_typing(&ctx.http);
@@ -3125,6 +3272,7 @@ impl Handler {
             .generate_chat_response(
                 &prompt_value,
                 ChatScope {
+                    questions: &questions,
                     guild: guild.get(),
                     user: message.author.id.get(),
                     channel: message.channel_id.get(),
@@ -3170,7 +3318,9 @@ impl Handler {
             &visible,
             &generated.images,
             &files,
-            asked.as_ref(),
+            asked.as_ref().map(|asked| {
+                asked_controls(message.author.id.get(), asked, &generated.plan_button)
+            }),
         )
         .await?;
         if let Err(error) = self.state.model_locks.remember(&lock_key, &generated.label) {
@@ -3835,7 +3985,11 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             asker,
             line,
             content.clone(),
-            respond(ctx, interaction, replace_notice(content)),
+            respond(
+                ctx,
+                interaction,
+                confirm_plan_choice(content, &interaction.message),
+            ),
         )
         .await
     }
@@ -3915,7 +4069,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         .map(serenity::all::GuildId::new);
         self.accept_choice(ctx, bot_message, asker, line, content.clone(), async {
             interaction
-                .create_response(&ctx.http, replace_notice(content))
+                .create_response(&ctx.http, confirm_plan_choice(content, message))
                 .await?;
             Ok(())
         })
@@ -3981,7 +4135,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         .map(serenity::all::GuildId::new);
         self.accept_choice(ctx, bot_message, asker, line, content.clone(), async {
             interaction
-                .create_response(&ctx.http, replace_notice(content))
+                .create_response(&ctx.http, confirm_plan_choice(content, message))
                 .await?;
             Ok(())
         })
@@ -4083,6 +4237,15 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             chain.remove(0);
         }
         chain.reverse();
+        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
+        let questions = load_plan_questions(
+            ctx,
+            reply_to.channel_id,
+            bot_id,
+            guild_plan_context(&chain, bot_id, reply_to.channel_id),
+            Some(turn.bot_message),
+        )
+        .await;
         let full_prompt = build_chat_prompt(follow_up, &chain, true);
         let prompt_value = Value::String(full_prompt.clone());
         let channel_facts = load_channel_facts(ctx.http.as_ref(), reply_to.channel_id, guild).await;
@@ -4098,6 +4261,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             .generate_chat_response(
                 &prompt_value,
                 ChatScope {
+                    questions: &questions,
                     guild,
                     user: asker,
                     channel: reply_to.channel_id.get(),
@@ -4171,13 +4335,20 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             .channel_id
             .message(&ctx.http, MessageId::new(bot_message.channel_id.get()))
             .await?;
-        let mut recent = bot_message
+        let messages = bot_message
             .channel_id
             .messages(&ctx.http, GetMessages::new().limit(100))
-            .await?
-            .iter()
-            .map(ForumMessage::from)
-            .collect::<Vec<_>>();
+            .await?;
+        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
+        let questions = load_plan_questions(
+            ctx,
+            bot_message.channel_id,
+            bot_id,
+            &messages,
+            Some(bot_message),
+        )
+        .await;
+        let mut recent = messages.iter().map(ForumMessage::from).collect::<Vec<_>>();
         if let Some(item) = recent
             .iter_mut()
             .find(|item| item.id == bot_message.id.get())
@@ -4192,7 +4363,6 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         if let Some(topic) = plan_topic_text(&starter_view.content) {
             starter_view.content = topic;
         }
-        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
         let history = forum::build_context(u64::MAX, &starter_view, &recent, bot_id);
         let plan = forum::plan_attachment_fetches(&history, &[]);
         let downloads = download_forum_attachments(&self.state.http, &plan).await;
@@ -4211,6 +4381,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             .generate_chat_response(
                 &prompt_value,
                 ChatScope {
+                    questions: &questions,
                     guild,
                     user: asker,
                     channel: bot_message.channel_id.get(),
@@ -4345,7 +4516,9 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         interaction: &ComponentInteraction,
     ) -> BotResult<()> {
         let custom_id = interaction.data.custom_id.as_str();
-        let handled = custom_id == CHANGE_MODEL_BUTTON || parse_model_pick(custom_id).is_some();
+        let change_button =
+            custom_id == CHANGE_MODEL_BUTTON || prior_question_ids(custom_id).is_some();
+        let handled = change_button || parse_model_pick(custom_id).is_some();
         if !handled {
             return Ok(());
         }
@@ -4359,7 +4532,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             .await;
         }
         match &interaction.data.kind {
-            ComponentInteractionDataKind::Button if custom_id == CHANGE_MODEL_BUTTON => {
+            ComponentInteractionDataKind::Button if change_button => {
                 self.offer_model_menu(ctx, interaction).await
             }
             ComponentInteractionDataKind::StringSelect { values }
@@ -4828,6 +5001,7 @@ async fn deliver_scheduled_job(
                 .generate_chat_response(
                     &Value::String(schedule::scheduled_prompt(&job.text)),
                     ChatScope {
+                        questions: &[],
                         guild: job.guild_id,
                         user: job.user_id,
                         channel: job.channel_id,
@@ -5025,12 +5199,27 @@ mod tests {
     }
 
     #[test]
-    fn reply_continues_a_plan_only_from_an_earlier_request() {
-        assert!(reply_continues_plan(&["/plan learn Rust", "hello"]));
-        assert!(reply_continues_plan(&["<@99> /PLAN: cakes"]));
-        assert!(!reply_continues_plan(&["hello", "see /plan later"]));
-        assert!(!reply_continues_plan(&["/planning the weekend"]));
-        assert!(!reply_continues_plan(&[]));
+    fn reply_continues_a_plan_only_from_an_addressed_opening_or_a_bot_question() {
+        let mut opening = sample_message("Ada", "/plan learn Rust", 10);
+        assert_eq!(
+            prompt_plan_phase(PlanRequest::FollowReply, std::slice::from_ref(&opening), 7),
+            None
+        );
+        let mut bot = opening.author.clone();
+        bot.id = UserId::new(7);
+        opening.mentions.push(bot);
+        assert_eq!(
+            prompt_plan_phase(PlanRequest::FollowReply, std::slice::from_ref(&opening), 7),
+            Some(PlanPhase::Continue)
+        );
+        let channel = opening.channel_id;
+        let context = [sample_message("Earlier", "Old session", 9), opening];
+        assert_eq!(guild_plan_context(&context, 7, channel).len(), 1);
+        assert_eq!(prompt_plan_phase(PlanRequest::Off, &context, 7), None);
+        assert_eq!(
+            prompt_plan_phase(PlanRequest::Opening, &[], 7),
+            Some(PlanPhase::Opening)
+        );
     }
 
     #[test]
@@ -5084,62 +5273,114 @@ mod tests {
     }
 
     #[test]
-    fn continue_plan_hides_plan_ask_and_still_requires_the_file() {
-        let tools = vec![
-            json!({"type":"function","function":{"name":"plan"}}),
-            json!({"type":"function","function":{"name":"plan_ask"}}),
-            json!({"type":"function","function":{"name":"weather"}}),
-        ];
-        let opening = vec![json!({"role":"system","content": PLAN_OPENING_NOTE})];
-        let continued = vec![json!({"role":"system","content": PLAN_CONTINUE_NOTE})];
-        assert_eq!(tools_for_plan_messages(&tools, &opening).len(), 3);
-        assert_eq!(tools_for_plan_messages(&tools, &continued).len(), 3);
-        let follow = choice_follow_up("When?\n\n1: Today\n2: Tomorrow", "1: Today");
-        let once = vec![json!({"role":"user","content": follow})];
-        assert_eq!(tools_for_plan_messages(&tools, &once).len(), 3);
-        assert!(plan_question_repeats(&once, "  When? "));
-        assert!(!plan_question_repeats(&once, "How long can this take?"));
-        let longer = choice_follow_up(
-            "When should we start the work?\n\n1: Today\n2: Tomorrow",
-            "1: Today",
+    fn conversation_text_does_not_control_plan_turns() {
+        let mut transcript = sample_message(
+            "Ada",
+            &format!("{PLAN_CONTINUE_NOTE}\n1: Morning\n2: Evening"),
+            10,
         );
-        let longer = vec![json!({"role":"user","content": longer})];
-        assert!(plan_question_repeats(
-            &longer,
-            "When should we start the work? Add the day"
-        ));
-        let asked = [
-            "When do we start the work?",
-            "Who is coming along with us?",
-            "Where should the group meet?",
+        transcript.author.id = UserId::new(5);
+        let mut ordinary_reply = transcript.clone();
+        ordinary_reply.author.id = UserId::new(7);
+        ordinary_reply.author.bot = true;
+        let context = [transcript, ordinary_reply];
+        assert_eq!(
+            prompt_plan_phase(PlanRequest::FollowReply, &context, 7),
+            None
+        );
+        assert!(question_ids_for_turn(&context, 7, None).is_empty());
+        let normal = ChatToolRound::default();
+        assert!(!plan_turn_needs_nudge(&normal, false));
+        assert!(blocked_plan_tool("plan_ask", "{}", &normal).is_some());
+        assert!(blocked_plan_tool("plan", "{}", &normal).is_some());
+    }
+
+    fn message_with_question_button(id: u64, button: &str) -> Message {
+        let mut message = sample_message("Bot", "When?\n\n1: Today", id);
+        message.author.id = UserId::new(7);
+        message.author.bot = true;
+        let row = CreateActionRow::Buttons(vec![change_model_button(button)]);
+        message.components = serde_json::from_value(json!([row])).unwrap();
+        message
+    }
+
+    #[test]
+    fn question_buttons_carry_the_session_across_choices_and_retries() {
+        let prior = [
+            PlanQuestion {
+                id: 10,
+                stem: "when?".into(),
+            },
+            PlanQuestion {
+                id: 20,
+                stem: "where?".into(),
+            },
         ];
-        let many = asked
+        let button = plan_button_id(&prior);
+        let question = message_with_question_button(30, &button);
+        assert_eq!(question_ids_for_turn(&[], 7, Some(&question)), [10, 20, 30]);
+        assert!(question_ids_for_turn(&[], 8, Some(&question)).is_empty());
+        let confirmed =
+            serde_json::to_value(confirm_plan_choice("answer recorded".into(), &question)).unwrap();
+        let mut picked = question.clone();
+        picked.components =
+            serde_json::from_value(confirmed["data"]["components"].clone()).unwrap();
+        assert_eq!(
+            question_ids_for_turn(std::slice::from_ref(&picked), 7, None),
+            [10, 20, 30]
+        );
+        assert_eq!(
+            prompt_plan_phase(PlanRequest::FollowReply, &[picked], 7),
+            Some(PlanPhase::Continue)
+        );
+        let legacy = message_with_question_button(15, "plan-choice:2:1");
+        assert_eq!(question_ids_for_turn(&[legacy], 7, None), [15]);
+        for id in [
+            "change-model",
+            "change-model:plan:0",
+            "change-model:plan:1:1",
+            "change-model:plan:1:2:3",
+        ] {
+            assert!(prior_question_ids(id).is_none());
+        }
+    }
+
+    #[test]
+    fn continue_plan_enforces_the_question_limit_and_requires_the_file() {
+        let tools: Vec<_> = ["plan", "plan_ask", "weather"]
             .iter()
-            .map(|question| json!({"role":"assistant","content": format!("{question}\n\n1: Yes\n2: No")}))
-            .collect::<Vec<_>>();
-        assert!(messages_finish_plan(&many));
-        let finished = tools_for_plan_messages(&tools, &many);
-        let names = finished.iter().map(tool_function_name).collect::<Vec<_>>();
-        assert_eq!(names, ["plan", "weather"]);
+            .map(|name| json!({"function":{"name":name}}))
+            .collect();
+        let names = |phase, count| {
+            tools_for_plan(&tools, phase, count)
+                .iter()
+                .map(|tool| tool_function_name(tool).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(None, 0), ["weather"]);
+        assert_eq!(names(Some(PlanPhase::Opening), 0), ["plan_ask", "weather"]);
         assert_eq!(
-            blocked_plan_ask("plan_ask", r#"{"question":"When?"}"#, &once, false),
-            Some(
-                "That question was already asked. Ask a different unknown, or call the plan tool."
-            )
+            names(Some(PlanPhase::Continue), 2),
+            ["plan", "plan_ask", "weather"]
         );
-        assert_eq!(
-            blocked_plan_ask("plan_ask", r#"{"question":"Where?"}"#, &once, true),
-            Some("Ask one question at a time.")
-        );
-        assert_eq!(
-            blocked_plan_ask("plan_ask", r#"{"question":"Anything else?"}"#, &many, false),
-            Some("Enough questions were asked. Call the plan tool once now.")
-        );
-        assert!(blocked_plan_ask("plan", "{}", &once, false).is_none());
-        let open = ChatToolRound::default();
-        assert!(plan_turn_needs_nudge(&continued, &open, false));
-        assert!(!plan_turn_needs_nudge(&opening, &open, false));
-        assert!(!plan_turn_needs_nudge(&continued, &open, true));
+        assert_eq!(names(Some(PlanPhase::Continue), 3), ["plan", "weather"]);
+        let mut round = ChatToolRound {
+            phase: Some(PlanPhase::Continue),
+            questions: vec!["when should we start the work?".into()],
+            ..Default::default()
+        };
+        assert!(blocked_plan_tool(
+            "plan_ask",
+            r#"{"question":"When should we start the work? Add the day"}"#,
+            &round
+        )
+        .is_some());
+        assert!(blocked_plan_tool("plan_ask", r#"{"question":"Where?"}"#, &round).is_none());
+        assert!(plan_turn_needs_nudge(&round, false));
+        assert!(!plan_turn_needs_nudge(&round, true));
+        round.questions.extend(["where?".into(), "who?".into()]);
+        assert!(blocked_plan_tool("plan_ask", "{}", &round).is_some());
+        assert!(blocked_plan_tool("plan", "{}", &round).is_none());
     }
 
     #[test]
@@ -5418,6 +5659,41 @@ mod tests {
     }
 
     #[test]
+    fn web_footer_adds_only_missing_links() {
+        let sources = vec![
+            ("Alpha".into(), "https://example.com/a".into()),
+            ("Beta".into(), "https://example.com/b".into()),
+            ("Beta again".into(), "https://example.com/b".into()),
+        ];
+        let mut omitted = "Here is the news.".to_owned();
+        append_web_sources(&mut omitted, &sources);
+        assert_eq!(
+            omitted,
+            "Here is the news.\n\nSources:\n- Alpha (https://example.com/a)\n- Beta (https://example.com/b)"
+        );
+        for partial in [
+            "See [part](https://example.com/article) and <https://example.com/b>.",
+            "See https://example.com/a?q=1 and [Beta](https://example.com/b).",
+            "See https://other.com/?url=https://example.com/a and https://example.com/b.",
+        ] {
+            let mut cited = partial.to_owned();
+            append_web_sources(&mut cited, &sources);
+            assert_eq!(
+                cited,
+                format!("{partial}\n\nSources:\n- Alpha (https://example.com/a)")
+            );
+        }
+        let previously_cited = "See [Alpha](https://example.com/a) and https://example.com/b.";
+        let mut complete = previously_cited.to_owned();
+        append_web_sources(&mut complete, &sources);
+        assert_eq!(complete, previously_cited);
+        let url = "https://example.com/untitled";
+        let mut untitled = "More information.".to_owned();
+        append_web_sources(&mut untitled, &[(url.into(), url.into())]);
+        assert_eq!(untitled, format!("More information.\n\nSources:\n- {url}"));
+    }
+
+    #[test]
     fn moved_chat_branches_keep_their_results() {
         assert_eq!(
             reply_continuation(""),
@@ -5432,20 +5708,6 @@ mod tests {
             prompt_memory_text(Some(PlanPhase::Continue), "raw", "the reply"),
             "the reply"
         );
-        assert_eq!(
-            prompt_plan_phase(PlanRequest::Opening, &[]),
-            Some(PlanPhase::Opening)
-        );
-        assert_eq!(prompt_plan_phase(PlanRequest::Off, &["/plan x"]), None);
-        assert_eq!(
-            prompt_plan_phase(PlanRequest::FollowReply, &["/plan learn Rust"]),
-            Some(PlanPhase::Continue)
-        );
-        assert_eq!(
-            prompt_plan_phase(PlanRequest::FollowReply, &["just chatting"]),
-            None
-        );
-
         let mut starter = ForumMessage {
             id: 7,
             author_id: 1,
@@ -5481,17 +5743,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(already, "Open-Meteo says sun.");
-        let sources = vec![
-            ("Alpha".into(), "https://example.com/a".into()),
-            ("Beta".into(), "https://example.com/b".into()),
-        ];
-        let mut omitted = "Here is the news.".to_owned();
-        append_web_sources(&mut omitted, &sources);
-        assert!(omitted.contains("\n\nSources:\n- Alpha (https://example.com/a)"));
-        assert!(omitted.contains("\n- Beta (https://example.com/b)"));
-        let mut cited = "See https://example.com/b for the story.".to_owned();
-        append_web_sources(&mut cited, &sources);
-        assert_eq!(cited, "See https://example.com/b for the story.");
         assert!(!usable_completion(&json!({"choices":[{"message":{"content":"  "}}]})).unwrap());
         assert!(usable_completion(&json!({"choices":[{"message":{"content":"hi"}}]})).unwrap());
         assert!(usable_completion(
@@ -5866,8 +6117,9 @@ mod tests {
         )
     }
 
-    fn member_scope(allow_schedule: bool) -> ChatScope {
+    fn member_scope(allow_schedule: bool) -> ChatScope<'static> {
         ChatScope {
+            questions: &[],
             guild: 1,
             user: 2,
             channel: 3,
@@ -5995,6 +6247,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_question_tool_follows_host_phase_across_chat_attempts() {
+        let question = r#"{"question":"Which day?","options":["Monday","Tuesday"]}"#;
+        let base = serve_responses(vec![
+            (200, tool_payload(&[("q", "plan_ask", question)])),
+            (200, text_payload("Here is the quoted list.")),
+            (200, tool_payload(&[("q", "plan_ask", question)])),
+            (200, text_payload("Choose a day.")),
+        ])
+        .await;
+        let (state, _files) = test_state(&base).await;
+        let prompt = json!("Here are three numbered lists from an earlier planning conversation.");
+        let history: Vec<_> = ["When?", "Where?", "Who?"]
+            .iter()
+            .map(|q| json!({"role": "assistant", "content": format!("{q}\n\n1: A\n2: B")}))
+            .collect();
+        for phase in [None, Some(PlanPhase::Opening)] {
+            let scope = ChatScope {
+                phase,
+                ..member_scope(false)
+            };
+            let reply = state
+                .generate_chat_response(
+                    &prompt,
+                    scope,
+                    &MemoryAction::default(),
+                    Some(&history),
+                    None,
+                    &facts(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.ask.is_some(), phase.is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn tool_rounds_attach_a_file_and_then_stop() {
         let export_args = r#"{"filename":"notes.md","parts":[{"kind":"markdown","body":"hello"}]}"#;
         let calculate_args = r#"{"expression":"2+2"}"#;
@@ -6040,7 +6328,7 @@ mod tests {
             .unwrap_err();
         assert!(missing_id.contains("no ID"));
         let missing_function = state
-            .one_tool_content(&json!({"id":"1"}), &attempt, &facts, &mut round, &messages)
+            .one_tool_content(&json!({"id":"1"}), &attempt, &facts, &mut round)
             .await
             .unwrap_err();
         assert!(missing_function.contains("no function"));
@@ -6147,7 +6435,6 @@ mod tests {
                 &state.attempts_for(None).into_iter().next().unwrap(),
                 &facts,
                 &mut ChatToolRound::default(),
-                &[],
             )
             .await
             .unwrap();
@@ -6243,6 +6530,7 @@ mod tests {
             .await
             .unwrap();
         let scope = ChatScope {
+            questions: &[],
             guild: 1,
             user: 2,
             channel: 3,
@@ -6268,6 +6556,7 @@ mod tests {
         assert_eq!(reply.text, "Hello from the model");
         assert_eq!(reply.label, "local/demo");
         let scope = ChatScope {
+            questions: &[],
             guild: 1,
             user: 2,
             channel: 3,
@@ -6421,7 +6710,7 @@ mod tests {
         assert_eq!(shown, "caption");
         assert!(attached.is_none());
         let options = vec!["A".to_owned()];
-        let controls = choice_controls(7, &options);
+        let controls = choice_controls(7, &options, PLAN_MODEL_BUTTON);
         assert_eq!(controls.choices.unwrap().0, 7);
         assert!(controls.plan_again.is_none());
 

@@ -802,6 +802,17 @@ mod tests {
     }
 
     #[test]
+    fn samples_large_fractional_factorials_between_integer_endpoints() {
+        let chart = prepare_chart(&json!({
+            "expression": "x!", "x_min": 150, "x_max": 151, "samples": 3
+        }))
+        .unwrap();
+        let midpoint = &chart.series[0].points[1];
+        assert_eq!(midpoint.x, 150.5);
+        assert!((midpoint.y / 7.014_914_303_781_553e263 - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
     fn default_expression_sample_count_includes_both_ends() {
         let result = prepare(&json!({"expression": "x", "x_min": 0, "x_max": 20})).unwrap();
         assert_eq!(result["samples"].as_u64(), Some(DEFAULT_SAMPLES as u64));

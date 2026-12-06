@@ -242,7 +242,9 @@ fn lanczos_gamma(mut z: f64) -> Result<f64, String> {
         acc += coefficient / (z + index as f64);
     }
     let t = z + G + 0.5;
-    let value = (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * acc;
+    // The power can overflow before the decaying exponential brings the product into range.
+    let log_gamma = 0.5 * std::f64::consts::TAU.ln() + (z + 0.5) * t.ln() - t + acc.ln();
+    let value = log_gamma.exp();
     ensure_finite(value)?;
     Ok(value)
 }
@@ -302,6 +304,24 @@ mod tests {
         );
         assert_eq!(
             evaluate("200!").unwrap_err(),
+            "Calculation result is too large"
+        );
+    }
+
+    #[test]
+    fn large_fractional_factorials_overflow_only_when_the_result_is_too_large() {
+        for (expression, expected) in [
+            ("150.5!", 7.014_914_303_781_553e263),
+            ("170.6!", 1.585_896_909_667_256_3e308),
+        ] {
+            let result = evaluate(expression).unwrap();
+            assert!(
+                (result / expected - 1.0).abs() < 1e-12,
+                "{expression} = {result}"
+            );
+        }
+        assert_eq!(
+            evaluate("170.7!").unwrap_err(),
             "Calculation result is too large"
         );
     }

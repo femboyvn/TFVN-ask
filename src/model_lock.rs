@@ -163,7 +163,6 @@ fn is_lock_label(label: &str) -> bool {
     };
     !provider.is_empty()
         && !model.is_empty()
-        && !model.contains('/')
         && provider.chars().count() <= MAX_PROVIDER_CHARS
         && model.chars().count() <= MAX_MODEL_CHARS
         && !label.chars().any(|c| c.is_control() || c.is_whitespace())

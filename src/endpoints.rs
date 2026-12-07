@@ -45,6 +45,24 @@ pub struct EndpointSet {
     fallback_model: Option<(String, String)>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModelWakeError {
+    Unknown,
+    Unavailable,
+    Ambiguous,
+}
+
+impl ModelWakeError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Unknown | Self::Unavailable => {
+                "I couldn't find that model in the configured list."
+            }
+            Self::Ambiguous => "That name matches more than one configured model.",
+        }
+    }
+}
+
 /// A forum tag. `name` is the Discord label, at most 20 characters.
 /// `label` is the full `provider/model` sent to the chat endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +125,7 @@ impl EndpointSet {
         let Some((provider, model)) = label.split_once('/') else {
             return Err("A locked model must be provider/model.".into());
         };
-        if provider.is_empty() || model.is_empty() || model.contains('/') {
+        if provider.is_empty() || model.is_empty() {
             return Err("A locked model must be provider/model.".into());
         }
         let Some(endpoint) = self.endpoint_named(provider) else {
@@ -133,7 +151,7 @@ impl EndpointSet {
         let Some((provider, model)) = label.split_once('/') else {
             return Vec::new();
         };
-        if provider.is_empty() || model.is_empty() || model.contains('/') {
+        if provider.is_empty() || model.is_empty() {
             return Vec::new();
         }
         let mut attempts = Vec::new();
@@ -170,6 +188,49 @@ impl EndpointSet {
             }
         }
         choices
+    }
+
+    pub fn resolve_model_wake(&self, name: &str) -> Result<String, ModelWakeError> {
+        if name.contains('/') {
+            if let Ok(attempt) = self.pinned_attempt(name) {
+                return Ok(attempt.label());
+            }
+        }
+
+        let pairs = self
+            .endpoints
+            .iter()
+            .flat_map(|endpoint| endpoint.models.iter().map(|model| (&endpoint.name, model)));
+        if let Some((provider, model)) = pairs
+            .clone()
+            .find(|(_, model)| model.eq_ignore_ascii_case(name))
+        {
+            return Ok(format!("{provider}/{model}"));
+        }
+
+        let words = model_name_words(name);
+        let alias = match words.as_str() {
+            "gpt astra 6" | "gpt 6 astra" => Some("gpt-6-astra"),
+            "6 lunar" | "6 luna" | "luna 6" | "lunar 6" | "gpt 6 luna" | "gpt 6 lunar" => {
+                Some("gpt-6-luna")
+            }
+            _ => None,
+        };
+        let mut matches = pairs.filter(|(_, model)| {
+            alias.is_some_and(|alias| model.eq_ignore_ascii_case(alias))
+                || model_name_words(model) == words
+        });
+        let Some((provider, model)) = matches.next() else {
+            return Err(if alias.is_some() {
+                ModelWakeError::Unavailable
+            } else {
+                ModelWakeError::Unknown
+            });
+        };
+        if matches.any(|(_, other)| !other.eq_ignore_ascii_case(model)) {
+            return Err(ModelWakeError::Ambiguous);
+        }
+        Ok(format!("{provider}/{model}"))
     }
 
     /// One Discord tag per endpoint that lists each model, in that model order.
@@ -711,18 +772,24 @@ where
 
 #[cfg(test)]
 pub fn set_for_test(base_url: &str, model: &str) -> EndpointSet {
-    EndpointSet::parse(
-        &serde_json::json!({
-            "endpoints": [{
-                "name": "local",
+    set_for_test_endpoints(&[("local", base_url, &[model])])
+}
+
+#[cfg(test)]
+pub fn set_for_test_endpoints(config: &[(&str, &str, &[&str])]) -> EndpointSet {
+    let endpoints: Vec<_> = config
+        .iter()
+        .map(|(name, base_url, models)| {
+            serde_json::json!({
+                "name": name,
                 "base_url": base_url,
                 "api_key": "test-key",
-                "models": [model]
-            }]
-        }),
-        |_| None,
-    )
-    .expect("test endpoint set")
+                "models": models
+            })
+        })
+        .collect();
+    EndpointSet::parse(&serde_json::json!({"endpoints": endpoints}), |_| None)
+        .expect("test endpoint set")
 }
 
 pub fn append_provider_label(text: &str, label: &str) -> String {
@@ -834,6 +901,14 @@ fn valid_provider_name(name: &str) -> bool {
         && name.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
         })
+}
+
+fn model_name_words(name: &str) -> String {
+    name.split(|c: char| c.is_whitespace() || matches!(c, '-' | '_'))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 fn normalize_model_key(model: &str) -> String {
@@ -1154,6 +1229,69 @@ mod tests {
             (name == "BACKUP_API_KEY").then(|| "backup-key".to_owned())
         })
         .unwrap()
+    }
+
+    #[test]
+    fn model_wake_resolves_aliases_in_configured_provider_order() {
+        let mut config = sample_config();
+        config["endpoints"][0]["name"] = json!("openai-pro");
+        config["endpoints"][0]["models"] = json!(["gpt-6-astra", "gpt-5.5", "gpt-5_5"]);
+        config["endpoints"][1]["name"] = json!("openai-plus");
+        config["endpoints"][1]["models"] = json!(["gpt-6-astra", "gpt-5-5"]);
+        let set = EndpointSet::parse(&config, |_| Some("backup-key".into())).unwrap();
+
+        for name in ["gpt astra 6", "gpt 6 ASTRA", "gpt-6-astra"] {
+            assert_eq!(
+                set.resolve_model_wake(name).unwrap(),
+                "openai-pro/gpt-6-astra"
+            );
+        }
+        assert_eq!(
+            set.resolve_model_wake("OPENAI-PLUS/GPT-6-ASTRA").unwrap(),
+            "openai-plus/gpt-6-astra"
+        );
+        assert_eq!(
+            set.resolve_model_wake("gpt 5.5").unwrap(),
+            "openai-pro/gpt-5.5"
+        );
+        assert_eq!(
+            set.resolve_model_wake("gpt-5-5").unwrap(),
+            "openai-plus/gpt-5-5"
+        );
+        assert_eq!(
+            set.resolve_model_wake("gpt 5 5"),
+            Err(ModelWakeError::Ambiguous)
+        );
+        for name in ["missing", "openai-pro/missing", "openai-plus/gpt 6 astra"] {
+            assert_eq!(set.resolve_model_wake(name), Err(ModelWakeError::Unknown));
+        }
+    }
+
+    #[test]
+    fn model_wake_rejects_an_alias_that_matches_two_configured_ids() {
+        let set = set_for_test_endpoints(&[(
+            "local",
+            "https://models.example/v1",
+            &["gpt-6-astra", "gpt-astra-6"],
+        )]);
+        assert_eq!(
+            set.resolve_model_wake("gpt astra 6"),
+            Err(ModelWakeError::Ambiguous)
+        );
+        assert_eq!(
+            set.resolve_model_wake("gpt-astra-6").unwrap(),
+            "local/gpt-astra-6"
+        );
+    }
+
+    #[test]
+    fn model_wake_accepts_configured_namespaced_model_ids() {
+        let set = set_for_test("https://models.example/v1", "vendor/demo");
+        for name in ["vendor/demo", "local/vendor/demo"] {
+            let label = set.resolve_model_wake(name).unwrap();
+            assert_eq!(label, "local/vendor/demo");
+            assert_eq!(set.pinned_attempt(&label).unwrap().model, "vendor/demo");
+        }
     }
 
     #[test]

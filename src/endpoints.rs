@@ -39,6 +39,7 @@ struct Endpoint {
 
 pub struct EndpointSet {
     endpoints: Vec<Endpoint>,
+    image_api_key: Option<String>,
     default_model: String,
     /// `provider/model` used after the requested model fails. When absent, the
     /// walk continues through the other configured models.
@@ -75,6 +76,13 @@ pub struct ForumModelTag {
 #[serde(deny_unknown_fields)]
 struct EndpointsFile {
     endpoints: Vec<EndpointConfig>,
+    image_generation: Option<ImageGenerationConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageGenerationConfig {
+    api_key_env: String,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +119,10 @@ impl EndpointSet {
 
     pub fn default_model(&self) -> &str {
         &self.default_model
+    }
+
+    pub fn image_api_key(&self) -> Option<&str> {
+        self.image_api_key.as_deref()
     }
 
     pub fn default_label(&self) -> String {
@@ -512,8 +524,14 @@ impl EndpointSet {
             endpoints.push(endpoint);
         }
         let default_model = endpoints[0].models[0].clone();
+        let image_api_key = file
+            .image_generation
+            .map(|config| config.resolve_key(&mut env_lookup))
+            .transpose()?
+            .flatten();
         Ok(Self {
             endpoints,
+            image_api_key,
             default_model,
             fallback_model: None,
         })
@@ -606,6 +624,7 @@ impl EndpointSet {
         let default_model = endpoint.models[0].clone();
         Ok(Self {
             endpoints: vec![endpoint],
+            image_api_key: None,
             default_model,
             fallback_model: None,
         })
@@ -679,6 +698,25 @@ impl EndpointSet {
                 .find(|candidate| candidate.eq_ignore_ascii_case(model))
                 .cloned()
         })
+    }
+}
+
+impl ImageGenerationConfig {
+    fn resolve_key(
+        self,
+        env_lookup: &mut impl FnMut(&str) -> Option<String>,
+    ) -> Result<Option<String>, String> {
+        let name = self.api_key_env.trim();
+        if !valid_env_name(name) {
+            return Err("image_generation needs a valid api_key_env name.".into());
+        }
+        let key = env_lookup(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if key.is_none() {
+            eprintln!("Image generation is disabled because its API key is missing.");
+        }
+        Ok(key)
     }
 }
 
@@ -1229,6 +1267,26 @@ mod tests {
             (name == "BACKUP_API_KEY").then(|| "backup-key".to_owned())
         })
         .unwrap()
+    }
+
+    #[test]
+    fn image_generation_uses_its_own_optional_key() {
+        let mut config = sample_config();
+        let load = |config: &Value, image_key: Option<&str>| {
+            EndpointSet::parse(config, |name| match name {
+                "BACKUP_API_KEY" => Some("backup-key".to_owned()),
+                "OPENAI_IMAGE_API_KEY" => image_key.map(str::to_owned),
+                _ => None,
+            })
+            .unwrap()
+        };
+        assert!(load(&config, Some("image-key")).image_api_key().is_none());
+        config["image_generation"] = json!({"api_key_env": "OPENAI_IMAGE_API_KEY"});
+        assert!(load(&config, None).image_api_key().is_none());
+        assert!(load(&config, Some(" ")).image_api_key().is_none());
+        let configured = load(&config, Some(" image-key "));
+        assert_eq!(configured.image_api_key(), Some("image-key"));
+        assert_eq!(configured.default_label(), "primary/claude-opus-5-5");
     }
 
     #[test]

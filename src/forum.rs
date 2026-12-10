@@ -840,7 +840,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn data_url(media_type: &str, bytes: &[u8]) -> String {
+pub(crate) fn data_url(media_type: &str, bytes: &[u8]) -> String {
     format!("data:{media_type};base64,{}", base64_encode(bytes))
 }
 

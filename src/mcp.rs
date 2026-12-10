@@ -627,6 +627,8 @@ mod tests {
                 "schedule_create",
                 "schedule_list",
                 "schedule_cancel",
+                "generate_image",
+                "retouch_image",
                 "future_lookup"
             ]
         );
@@ -824,7 +826,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 27);
         let channel_context = tools["result"]["tools"]
             .as_array()
             .unwrap()

@@ -12,5 +12,8 @@
       "api_key_env": "BACKUP_API_KEY",
       "models": ["gpt-4o-mini", "claude-opus-5-5"]
     }
-  ]
+  ],
+  "image_generation": {
+    "api_key_env": "OPENAI_IMAGE_API_KEY"
+  }
 }

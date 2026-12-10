@@ -204,6 +204,14 @@ Operator steps live in `docs/forum-chat.md`. Runtime behavior:
 
 HTTP 401, 403, 404, and 429 map to a one-line hint; other failures stay generic. Response bodies are not shown to the member. A single failed attempt returns that hint. When more than one attempt was tried, the member sees `Every configured endpoint failed. Last error: ...`. Startup logs the attempt labels and no keys.
 
+### Image generation
+
+Add the optional `image_generation` section from `endpoints.example.json` alongside `endpoints` in the active JSON config. Set the environment variable named by `image_generation.api_key_env` to an OpenAI key with GPT Image 2.6 Sunburst access and restart the bot. Remove the section or unset its key and restart to disable image generation. The bot needs Discord's **Embed Links** and **Attach Files** permissions in the channels where members use it.
+
+An addressed guild chat message or a message in an eligible forum thread can ask for a new image. KnownSphere previews the prompt and gives the requester five minutes to press **Generate**. A confirmation sends the previewed text in one OpenAI Images API request for one PNG. The bot replaces the confirmation with the image or a short error. A new generation requires a new confirmation.
+
+To retouch a photo, attach one PNG, JPEG, or WebP of at most 5 MiB and ask KnownSphere to retouch it. You can also reply directly to the photo in the same channel. The requester has five minutes to review the source filename and press **Retouch**. GPT-6.2 Sol analyzes the photo at `xhigh` reasoning effort and drafts an edit prompt, then GPT Image 2.6 Sunburst edits the original at `max` quality. The key configured in `image_generation.api_key_env` needs access to both models. The retouched PNG appears in the confirmation reply.
+
 ## Packaging
 
 `Dockerfile` builds with `rust:1.94-bookworm` and `cargo build --release --locked`, then copies the binary onto `debian:bookworm-slim`. The image installs CA certificates, Python 3, matplotlib, and DejaVu fonts, creates user `knowsphere` (uid 10001, home `/data`), and sets both store paths under `/data`. `MPLBACKEND` is `Agg`. The volume is `/data`. `.dockerignore` sends only the manifest, lockfile, Dockerfile, and `src/`. The chart script is compiled into the binary from `src/plot.py`.

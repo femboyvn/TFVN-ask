@@ -174,6 +174,20 @@ pub fn tool_definitions() -> Vec<Value> {
                 "id":{"type":"integer","minimum":1,"description":"Schedule id from schedule_create or schedule_list."}
             },"required":["id"],"additionalProperties":false}
         }),
+        json!({
+            "name":"generate_image",
+            "description":"Prepare a Discord confirmation when the member explicitly asks to create a new image in their latest message. Pass the visual brief as text. The member approves the prompt before it is sent to OpenAI.",
+            "inputSchema":{"type":"object","properties":{
+                "prompt":{"type":"string","minLength":1,"maxLength":crate::image_generation::MAX_PROMPT_CHARS}
+            },"required":["prompt"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"retouch_image",
+            "description":"Prepare a Discord confirmation to retouch one photo attached to the member's latest message or its direct reply target. Pass the member's desired changes or a request for a natural retouch.",
+            "inputSchema":{"type":"object","properties":{
+                "prompt":{"type":"string","minLength":1,"maxLength":crate::image_generation::MAX_PROMPT_CHARS}
+            },"required":["prompt"],"additionalProperties":false}
+        }),
     ]
 }
 
@@ -189,6 +203,9 @@ pub async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Valu
         "search_encyclopedia" => call_search_encyclopedia(client, arguments).await,
         "web_search" => Err("Web search runs on the chat endpoint.".into()),
         "research" => Err("Research runs on the chat endpoint.".into()),
+        "generate_image" | "retouch_image" => {
+            Err("Image requests require a Discord confirmation.".into())
+        }
         "export_file" => call_export_file(arguments),
         "plan" => call_plan(arguments),
         "plan_ask" => call_plan_ask(arguments),

@@ -632,7 +632,14 @@ impl State {
         }
         if let Some(turn) = scope.quiz {
             let default = self.config.endpoints.default_label();
-            if let Some(reply) = turn.resume(model.unwrap_or(&default)) {
+            let label = model.unwrap_or(&default);
+            if let Some(change) = turn.retry_missed()? {
+                return self
+                    .commit_quiz(scope, turn, change, label.to_owned())
+                    .await
+                    .map(GeneratedReply::from_quiz);
+            }
+            if let Some(reply) = turn.local_reply(label) {
                 return Ok(GeneratedReply::from_quiz(reply));
             }
         }
@@ -807,16 +814,27 @@ impl State {
                 &[quiz_input(&typed.classification_data())],
                 |action| match action {
                     quiz::Action::Chat {} => Ok(None),
-                    quiz::Action::Keep {} => Ok(Some((typed.issued.existing_submission(), false))),
-                    quiz::Action::Answer {} => Ok(Some((typed.submit(), false))),
-                    quiz::Action::Partial {} => Ok(Some((typed.submit(), true))),
+                    quiz::Action::Keep {} | quiz::Action::Answer {} | quiz::Action::Partial {} => {
+                        Ok(Some(action))
+                    }
                     _ => Err("Use answer, keep, partial, or chat.".into()),
                 },
             )
             .await?;
-        let Some((submission, partial)) = decision else {
+        let Some(action) = decision else {
             return Ok(None);
         };
+        if matches!(action, quiz::Action::Keep {}) {
+            return Ok(Some(typed.issued.existing_submission().keep()));
+        }
+        let submission = typed.submit();
+        let corrections = typed.corrections();
+        if !corrections.is_empty() {
+            let mut change = submission.keep();
+            change.text = format!("{}\n{}", corrections.join("\n"), change.text);
+            return Ok(Some(change));
+        }
+        let partial = matches!(action, quiz::Action::Partial {});
         if submission.complete() || (partial && submission.has_answers()) {
             return self
                 .grade_quiz(attempt, channel_facts, &submission)
@@ -8031,6 +8049,136 @@ mod tests {
         assert!(!generator.contains("Inspect the first item"));
         assert!(grader.contains("Inspect the first item"));
         assert!(!grader.contains("Inspect the second item"));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn quiz_invalid_choices_explain_the_range_and_keep_valid_answers() {
+        let issue = r#"{"action":"issue","instructions":"Answer by number.","questions":[
+            {"prompt":"Which color?","options":["Red","Blue"],"rubric":"Private key"},
+            {"prompt":"Name a pet","rubric":"Dog"}
+        ]}"#;
+        let base = serve_responses(vec![
+            (200, tool_payload(&[("issue", quiz::TOOL, issue)])),
+            (
+                200,
+                tool_payload(&[("answer", quiz::TOOL, r#"{"action":"answer"}"#)]),
+            ),
+        ])
+        .await;
+        let (state, _files) = test_state(&base).await;
+        forum_quiz_reply(&state, &[], 2, 10, "Quiz me").await;
+        let reply = forum_quiz_reply(&state, &[], 2, 11, "1. Z\n2. Dog\n7. Wrong").await;
+        assert!(reply.text.contains("Question 1") && reply.text.contains("A–B"));
+        assert!(reply.text.contains("Question 7"));
+        assert!(!reply.text.contains("Private key"));
+        let context = state.load_quiz(1, 2, 3, 12).await.unwrap();
+        let issued = context.issued_quiz(10).unwrap();
+        assert_eq!(issued.answer(1), None);
+        assert_eq!(issued.answer(2), Some("Dog"));
+        let progress = forum_quiz_reply(&state, &[], 2, 12, "quiz progress").await;
+        assert!(progress.text.contains("1/2"));
+        assert_eq!(
+            state.load_quiz(1, 2, 3, 13).await.unwrap().revision,
+            Some(11)
+        );
+    }
+
+    #[tokio::test]
+    async fn quiz_retries_keep_temporary_questions_private_after_memory_on() {
+        let issue = r#"{"action":"issue","instructions":"Answer.","questions":[{"prompt":"New topic","rubric":"New key"}]}"#;
+        let base =
+            serve_responses(vec![(200, tool_payload(&[("issue", quiz::TOOL, issue)]))]).await;
+        let (mut state, files) = test_state(&base).await;
+        for user in [2, 4] {
+            state
+                .memory_mcp
+                .call("memory_off", json!({}), 1, user, None)
+                .await
+                .unwrap();
+            state.memory_mcp.call("quiz_commit", json!({
+                "message_id":10, "label":"local/demo", "change":{
+                    "active":null,"text":"Grade", "graded_quiz_id":9,
+                    "outcome":{"correct":0,"skipped":0,"missed":[{"prompt":"Temporary","rubric":"Private"}]}
+                }
+            }),1,user,Some(3)).await.unwrap();
+            state
+                .memory_mcp
+                .call("memory_on", json!({}), 1, user, None)
+                .await
+                .unwrap();
+        }
+        let retry = forum_quiz_reply(&state, &[], 2, 11, "retry missed").await;
+        assert!(retry.text.contains("Temporary"));
+        forum_quiz_reply(&state, &[], 4, 11, "Quiz me on a new topic").await;
+        state.memory_mcp = MemoryMcp::connect_for_test(files.0[0].clone(), files.0[1].clone())
+            .await
+            .unwrap();
+        assert!(state.load_quiz(1, 2, 3, 11).await.unwrap().active.is_none());
+        assert!(state
+            .load_quiz(1, 4, 3, 11)
+            .await
+            .unwrap()
+            .issued_quiz(11)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn quiz_retry_missed_reuses_only_incorrect_questions_after_restart() {
+        let issue = r#"{"action":"issue","instructions":"Answer by number.","questions":[
+            {"prompt":"Which color?","options":["Red","Blue"],"rubric":"Private key"},
+            {"prompt":"Name a pet","rubric":"Dog"},
+            {"prompt":"Skipped question","rubric":"Skipped"}
+        ]}"#;
+        let grade = r#"{"action":"grade","score_label":"Score","review":"Review colors","skipped_label":"Skipped","marks":[
+            {"number":1,"correct":false,"explanation":"Try again."},
+            {"number":2,"correct":true,"explanation":"Good."}
+        ]}"#;
+        let (base, mut requests) = serve_recorded_responses(vec![
+            (200, tool_payload(&[("issue", quiz::TOOL, issue)])),
+            (
+                200,
+                tool_payload(&[("partial", quiz::TOOL, r#"{"action":"partial"}"#)]),
+            ),
+            (200, tool_payload(&[("grade", quiz::TOOL, grade)])),
+        ])
+        .await;
+        let (mut state, files) = test_state(&base).await;
+        forum_quiz_reply(&state, &[], 2, 10, "Quiz me").await;
+        let grade = forum_quiz_reply(&state, &[], 2, 11, "1. A\n2. Dog\nGrade what I have").await;
+        assert!(grade.text.contains("retry missed"));
+        state.memory_mcp = MemoryMcp::connect_for_test(files.0[0].clone(), files.0[1].clone())
+            .await
+            .unwrap();
+        let progress = forum_quiz_reply(&state, &[], 2, 12, "quiz progress").await;
+        assert!(progress.text.contains("1/2") && progress.text.contains("1 skipped"));
+        let other = forum_quiz_reply(&state, &[], 4, 13, "retry missed").await;
+        assert!(!other.text.contains("Which color?"));
+        let retry = forum_quiz_reply(&state, &[], 2, 14, "retry missed").await;
+        assert_eq!(retry.quiz.unwrap().quiz_id, Some(14));
+        assert!(retry.text.contains("Which color?") && retry.text.contains("Blue"));
+        assert!(
+            !retry.text.contains("Private key")
+                && !retry.text.contains("pet")
+                && !retry.text.contains("Skipped")
+        );
+        let context = state.load_quiz(1, 2, 3, 10).await.unwrap();
+        assert_eq!(context.grade.as_ref().unwrap().text, grade.text);
+        let issued = context.issued_quiz(14).unwrap();
+        assert_eq!(issued.answered(), 0);
+        assert_eq!(issued.total(), 1);
+        assert_eq!(
+            issued
+                .ui_submission(1, quiz::UiAnswer::Choice('B'))
+                .unwrap()
+                .grading_data()["questions"]["1"]["rubric"],
+            "Private key"
+        );
+        let duplicate = forum_quiz_reply(&state, &[], 2, 15, "retry missed").await;
+        assert_eq!(duplicate.quiz.unwrap().quiz_id, Some(14));
+        for _ in 0..3 {
+            requests.try_recv().unwrap();
+        }
         assert!(requests.try_recv().is_err());
     }
 

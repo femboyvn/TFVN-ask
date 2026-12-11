@@ -22,7 +22,9 @@ Press **Open quiz** to answer in a private Discord view. Pick multiple-choice an
 
 You can also send numbered replies such as `1. B` and `2. Your answer`, one per line. For multiple choice, use the option letter or the full option text. Send a number again to revise that answer, or ask to “grade what I have” for a partial grade. The bot checks whether a numbered list is a quiz submission before saving it. Requests for hints leave your existing answers in place. The answer key stays private while you are answering.
 
-Each member has their own attempt in the thread. Use the same thread to pick up an unfinished quiz after a restart. With memory off, the attempt lasts until the bot restarts. Asking KnownSphere to forget your memory or turn memory off clears your quizzes in that server. In guild text chat, address the bot to continue a quiz. The existing `new` command clears the quiz in that channel along with the conversation.
+If you enter an invalid choice, the bot explains which letters are available and keeps the valid answers in your message. Type `quiz progress` to share the number answered or your latest score in this channel. After grading, type `retry missed` to practice only the questions you answered incorrectly. Skipped questions stay out of the retry. Questions are renumbered starting at 1. The original grade remains available from its original launcher.
+
+Each member has their own attempt in the thread. Use the same thread to pick up an unfinished quiz after a restart. With memory off, the attempt and any retries last until the bot restarts. Asking KnownSphere to forget your memory or turn memory off clears your quizzes in that server. In guild text chat, address the bot to continue a quiz. The existing `new` command clears the quiz in that channel along with the conversation.
 
 The 🔄 reaction replays the recorded quiz reply. **Change model** on a quiz reply selects the model for the next turn and preserves the issued questions.
 

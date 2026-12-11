@@ -210,6 +210,7 @@ impl ConversationStore {
                     .cloned()
             });
         quiz::Context {
+            outcome: current.and_then(|journal| journal.outcome.clone()),
             revision: current.and_then(|journal| journal.revision),
             active: current.and_then(|journal| journal.active.clone()),
             reply,
@@ -248,19 +249,21 @@ impl ConversationStore {
         };
         // An attempt started while memory was off stays temporary if memory is later enabled.
         if !enabled
-            || self
-                .temporary_quizzes
-                .get(key)
-                .is_some_and(|journal| journal.active.is_some())
+            || self.temporary_quizzes.get(key).is_some_and(|journal| {
+                journal.active.is_some()
+                    || (change.retry_of.is_some() && change.retry_of == journal.revision)
+            })
         {
             let journal = self.temporary_quizzes.entry(key.to_owned()).or_default();
             journal.revision = Some(message_id);
+            journal.outcome = change.outcome;
             journal.active = change.active;
             journal.replies.insert(message_id, reply.clone());
             return Ok(reply);
         }
         let mut journal = self.durable_quiz(key, enabled).cloned().unwrap_or_default();
         journal.revision = Some(message_id);
+        journal.outcome = change.outcome;
         journal.active = change.active;
         journal.replies.insert(message_id, reply.clone());
         let row = ConversationRow::WithQuiz {

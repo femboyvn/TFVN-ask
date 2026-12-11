@@ -20,4 +20,6 @@ The bot reads recent visible messages from each post for context, including atta
 
 When image generation is enabled, ask the bot to retouch one attached PNG, JPEG, or WebP photo up to 5 MiB, or reply directly to the photo in the thread. Forum chat sends eligible images to the selected chat model as described above. Press **Retouch** to start the separate OpenAI analysis and Sunburst edit. KnownSphere attaches the retouched PNG to the confirmation reply.
 
+To match a reference style, attach the original first and the style reference second, or reply directly to the original and attach the style reference. Describe the changes you want, then check both filenames and press **Retouch**.
+
 If you requested the retouch, reply directly to its finished result with `export to zip` within 24 hours to download the original PNG in a ZIP archive.

@@ -212,6 +212,8 @@ An addressed guild chat message or a message in an eligible forum thread can ask
 
 To retouch a photo, attach one PNG, JPEG, or WebP of at most 5 MiB and ask KnownSphere to retouch it. You can also reply directly to the photo in the same channel. The requester has five minutes to review the source filename and press **Retouch**. GPT-6.2 Sol analyzes the photo at `xhigh` reasoning effort and drafts an edit prompt, then GPT Image 2.6 Sunburst edits the original at `max` quality. The key configured in `image_generation.api_key_env` needs access to both models. The retouched PNG appears in the confirmation reply.
 
+For a reference-style retouch, attach the original first and the style reference second, or reply directly to the original and attach the style reference. Ask KnownSphere to retouch the original using the reference and describe the desired changes. Review both filenames before pressing **Retouch**. Both images go to GPT-6.2 Sol for analysis and to Sunburst for the edit. Each may be a PNG, JPEG, or WebP up to 5 MiB.
+
 The member who requested a retouch can reply directly to the result with `export to zip` within 24 hours. The bot packages the original Sunburst PNG as `retouched-photo.zip` with one `retouched-photo.png` entry. The bot saves the original before uploading it to Discord in `.knownsphere_retouch_exports/` under the working directory. Docker keeps that directory on the existing `/data` volume, so exports can survive a restart. The bot removes expired files at startup and every minute.
 
 ## Packaging

@@ -188,6 +188,13 @@ pub fn tool_definitions() -> Vec<Value> {
                 "prompt":{"type":"string","minLength":1,"maxLength":crate::image_generation::MAX_PROMPT_CHARS}
             },"required":["prompt"],"additionalProperties":false}
         }),
+        json!({
+            "name":"retouch_with_reference",
+            "description":"Prepare a Discord confirmation to retouch a source photo using a separate style reference. The member supplies the source first and the reference second, or replies to the source with the reference attached. Pass their instructions for applying the style.",
+            "inputSchema":{"type":"object","properties":{
+                "prompt":{"type":"string","minLength":1,"maxLength":crate::image_generation::MAX_PROMPT_CHARS}
+            },"required":["prompt"],"additionalProperties":false}
+        }),
     ]
 }
 
@@ -203,7 +210,7 @@ pub async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Valu
         "search_encyclopedia" => call_search_encyclopedia(client, arguments).await,
         "web_search" => Err("Web search runs on the chat endpoint.".into()),
         "research" => Err("Research runs on the chat endpoint.".into()),
-        "generate_image" | "retouch_image" => {
+        "generate_image" | "retouch_image" | "retouch_with_reference" => {
             Err("Image requests require a Discord confirmation.".into())
         }
         "export_file" => call_export_file(arguments),

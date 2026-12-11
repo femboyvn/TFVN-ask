@@ -10,6 +10,7 @@ mod model_lock;
 mod plan;
 mod plot;
 mod research;
+mod retouch_zip;
 mod schedule;
 mod skills;
 mod storage;
@@ -365,6 +366,7 @@ struct State {
     http: reqwest::Client,
     memory_mcp: MemoryMcp,
     image_generation: image_generation::ImageGeneration,
+    retouch_cache: retouch_zip::Cache,
     member_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_request: Mutex<HashMap<String, Instant>>,
     bot_id: AtomicU64,
@@ -3753,6 +3755,7 @@ impl Handler {
             "Wake names are disabled.".into()
         };
         let help = format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and clear your model choice in this channel\n`{prefix} summarize [1-100]` - summarize recent messages\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\n`{MODEL_WAKE_EXAMPLE}` - choose a model for your reply. I save the model that answers for your later messages in this server and channel.\nAsk me for definitions, background facts, current news, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.
+Reply directly to your retouched photo with `export to zip` within 24 hours to download its original PNG.
 A formula in an answer is attached as a numbered image. The message cites [Formula 1] or [Công thức 1].\nIn an age-restricted channel I can answer adult topics. Minors are still off limits.\nYou can also ask me to remember a nickname, show what I remember, forget you, or turn memory off/on.\nStart a forum topic with `/plan`, or mention me with `/plan` first. I'll ask one question with a few choices, as `1: option`, `2: option`, and Custom. A date, number, time, link, duration, short answer, or longer note keeps those choices and adds a button that opens a form. Several facts open one form with up to five fields. If something important is still unknown, I ask a different question. I will not ask the same thing again. Then I attach the Markdown plan. Reply to that message with any changes and I’ll attach the revised plan.\nMention me or reply to one of my messages to chat.\nReact with 🔄 on an answer to try it once. To try again, react on the new answer.\nPress Change model on an answer, then pick the new model from the list.");
         for (index, chunk) in split_discord_message(&help).into_iter().enumerate() {
             if index == 0 {
@@ -3833,6 +3836,58 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         self.dispatch_message(ctx, message, false).await
     }
 
+    async fn try_retouch_export(&self, ctx: &Context, message: &Message) -> BotResult<bool> {
+        if !retouch_zip::is_export_request(&message.content) {
+            return Ok(false);
+        }
+        let Some(result_id) = direct_reply_id(message) else {
+            return Ok(false);
+        };
+        let bot_id = self.state.bot_id.load(Ordering::Relaxed);
+        if bot_id == 0 {
+            return Ok(false);
+        }
+        let loaded;
+        let result = match message.referenced_message.as_deref() {
+            Some(result) => result,
+            None => {
+                loaded = match message.channel_id.message(&ctx.http, result_id).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        eprintln!("Could not load the retouch reply: {error}");
+                        return Ok(false);
+                    }
+                };
+                &loaded
+            }
+        };
+        let Some(key) = retouch_zip::export_key(message, result, bot_id) else {
+            return Ok(false);
+        };
+        let archive = match self.state.retouch_cache.load_zip(key).await {
+            Ok(Some(archive)) => archive,
+            Ok(None) => {
+                reply(ctx, message, "The original is available to the member who requested the retouch for 24 hours.").await?;
+                return Ok(true);
+            }
+            Err(error) => {
+                eprintln!("Could not build the retouch ZIP: {error}");
+                reply(
+                    ctx,
+                    message,
+                    "I couldn't read the original retouched photo.",
+                )
+                .await?;
+                return Ok(true);
+            }
+        };
+        if let Err(error) = retouch_zip::upload(&ctx.http, message, archive).await {
+            eprintln!("Could not upload the retouch ZIP: {error}");
+            reply(ctx, message, "I couldn't attach the ZIP here.").await?;
+        }
+        Ok(true)
+    }
+
     async fn answer_mention(&self, ctx: &Context, message: &Message) -> BotResult<bool> {
         let bot_id = self.state.bot_id.load(Ordering::Relaxed);
         if bot_id == 0 || !message.mentions.iter().any(|user| user.id.get() == bot_id) {
@@ -3863,6 +3918,9 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         forum_repeat: bool,
     ) -> BotResult<()> {
         if message.author.bot || message.guild_id.is_none() {
+            return Ok(());
+        }
+        if self.try_retouch_export(ctx, message).await? {
             return Ok(());
         }
         if self.state.forum.is_some() {
@@ -5186,6 +5244,7 @@ impl EventHandler for Handler {
                             &ctx,
                             &interaction,
                             self.state.bot_id.load(Ordering::Relaxed),
+                            &self.state.retouch_cache,
                         )
                         .await
                 } else if interaction.data.custom_id.starts_with(PLAN_AGAIN_PREFIX) {
@@ -5417,6 +5476,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(State {
         config,
         image_generation,
+        retouch_cache: retouch_zip::Cache::default(),
         http,
         memory_mcp,
         member_locks: Mutex::new(HashMap::new()),
@@ -5429,6 +5489,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model_locks: ModelLocks::load(),
         schedules: Mutex::new(schedule::Store::load()),
     });
+    state.retouch_cache.start_cleanup();
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT
@@ -6450,7 +6511,7 @@ mod tests {
             .to_string()
     }
 
-    async fn read_http_request(socket: &mut tokio::net::TcpStream) {
+    pub(super) async fn read_http_request(socket: &mut tokio::net::TcpStream) {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -6547,6 +6608,9 @@ mod tests {
             http,
             memory_mcp,
             image_generation: image_generation::ImageGeneration::new(None).unwrap(),
+            retouch_cache: retouch_zip::Cache::new(
+                dir.join(format!("knowsphere-main-{pid}-{id}-retouches")),
+            ),
             member_locks: Mutex::new(HashMap::new()),
             last_request: Mutex::new(HashMap::new()),
             bot_id: AtomicU64::new(42),

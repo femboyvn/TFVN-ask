@@ -19,7 +19,7 @@ const MODEL: &str = "gpt-image-2.6-sunburst";
 const VISION_MODEL: &str = "gpt-6.2-sol";
 const OPENAI_URL: &str = "https://api.openai.com/v1";
 const MAX_PHOTO_BYTES: u64 = 5 * 1024 * 1024;
-const MAX_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(150);
 const INVALID_IMAGE: &str = "OpenAI returned an unusable image. Ask again to try a new request.";
@@ -238,6 +238,7 @@ impl ImageGeneration {
         ctx: &Context,
         interaction: &ComponentInteraction,
         bot_id: u64,
+        retouch_cache: &crate::retouch_zip::Cache,
     ) -> BotResult<()> {
         let (id, scope) = match confirmation_scope(interaction, bot_id) {
             Some(request) => request,
@@ -275,23 +276,31 @@ impl ImageGeneration {
             Ok(request) => request,
             Err(reason) => return respond(ctx, interaction, ephemeral_notice(reason)).await,
         };
-        let (status, caption, filename) = match &request {
-            ImageRequest::Generate(_) => (
-                "Generating image…",
-                "Here's your image.",
-                "generated-image.png",
-            ),
-            ImageRequest::Retouch { .. } => (
-                "Retouching photo…",
-                "Here's your retouched photo.",
-                "retouched-photo.png",
-            ),
+        let status = match &request {
+            ImageRequest::Generate(_) => "Generating image…",
+            ImageRequest::Retouch { .. } => "Retouching photo…",
         };
+        let retouch_key = matches!(&request, ImageRequest::Retouch { .. }).then_some(
+            crate::retouch_zip::OriginalKey {
+                guild: scope.guild,
+                channel: scope.channel,
+                message: interaction.message.id.get(),
+                requester: scope.user,
+            },
+        );
         respond(ctx, interaction, replace_notice(status)).await?;
         match openai.run(request, limit).await {
             Ok(png) => {
+                let (caption, attachment, cached) = match retouch_key {
+                    Some(key) => retouch_cache.prepare_photo(key, png).await,
+                    None => (
+                        "Here's your image.",
+                        CreateAttachment::bytes(png, "generated-image.png"),
+                        false,
+                    ),
+                };
                 let response = image_status(format!("{caption}\n\n`openai/{MODEL}`"))
-                    .new_attachment(CreateAttachment::bytes(png, filename));
+                    .new_attachment(attachment);
                 if finish_send(interaction.edit_response(&ctx.http, response))
                     .await
                     .is_ok()
@@ -299,11 +308,12 @@ impl ImageGeneration {
                     return Ok(());
                 }
                 eprintln!("Could not upload the generated image to Discord.");
-                finish_send(interaction.edit_response(
-                    &ctx.http,
-                    image_status("I couldn't confirm the image upload."),
-                ))
-                .await?;
+                let notice = if cached {
+                    crate::retouch_zip::PHOTO_UPLOAD_FAILED
+                } else {
+                    "I couldn't confirm the image upload."
+                };
+                finish_send(interaction.edit_response(&ctx.http, image_status(notice))).await?;
             }
             Err(reason) => {
                 eprintln!("Image generation failed: {reason}");

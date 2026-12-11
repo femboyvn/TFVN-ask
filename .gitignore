@@ -6,6 +6,7 @@ endpoints.json
 .knownsphere_forum_state.json
 .knownsphere_model_locks.json
 .knownsphere_schedules.json
+/.knownsphere_retouch_exports/
 *.json.tmp
 target/
 coverage/

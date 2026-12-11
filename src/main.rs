@@ -1035,8 +1035,8 @@ impl State {
         text: String,
         round: ChatToolRound,
     ) -> Result<(String, ChatToolRound), String> {
-        if round.phase == Some(PlanPhase::Revision) && round.plan_file.is_none() {
-            return Err("The model did not attach the revised plan.".into());
+        if let Some(error) = missing_plan_output(&round) {
+            return Err(error.into());
         }
         self.schedules.lock().await.apply(&round.schedule_ops)?;
         Ok((text, round))
@@ -1144,6 +1144,9 @@ impl State {
             .unwrap_or("{}");
         if let Some(error) = blocked_plan_tool(name, raw_arguments, round) {
             return Ok(json!({"error": error}).to_string());
+        }
+        if let Some(error) = attachment_limit_error(name, round) {
+            return Ok(error.to_string());
         }
         if image_generation::is_image_tool(name) {
             let proposal = match (round.allow_image, round.image_request.is_some()) {
@@ -1498,12 +1501,23 @@ fn round_has_attachment(round: &ChatToolRound) -> bool {
 }
 
 fn plan_turn_needs_nudge(round: &ChatToolRound, already_asked: bool) -> bool {
-    !already_asked
-        && match round.phase {
-            Some(PlanPhase::Revision) => round.plan_file.is_none(),
-            Some(PlanPhase::Continue) => round.ask.is_none() && round.files.is_empty(),
-            _ => false,
+    !already_asked && missing_plan_output(round).is_some()
+}
+
+fn missing_plan_output(round: &ChatToolRound) -> Option<&'static str> {
+    if round.plan_file.is_some() {
+        return None;
+    }
+    match round.phase {
+        Some(PlanPhase::Revision) => Some("The model did not attach the revised plan."),
+        Some(PlanPhase::Continue) if round.questions.len() >= MAX_PLAN_QUESTIONS => {
+            Some("The model did not attach the plan.")
         }
+        Some(PlanPhase::Continue) if round.ask.is_none() => {
+            Some("The model did not ask a question or attach the plan.")
+        }
+        _ => None,
+    }
 }
 
 struct PlanQuestion {
@@ -1814,7 +1828,17 @@ fn has_source_url(response: &str, url: &str) -> bool {
     })
 }
 
+fn attachment_limit_error(name: &str, round: &ChatToolRound) -> Option<Value> {
+    (matches!(name, "plot" | "export_file" | "plan")
+        && !export::can_attach_export(round.images.len(), round.files.len()))
+    .then(|| json!({"error": format!("Only {} files can be attached to one reply.", export::MAX_REPLY_ATTACHMENTS)}))
+}
+
 fn collect_tool_payload(name: &str, value: &mut Value, round: &mut ChatToolRound) {
+    if let Some(error) = attachment_limit_error(name, round) {
+        *value = error;
+        return;
+    }
     if name == "plot" {
         match plot::detach_image(value) {
             Ok(Some(bytes)) => round.images.push(bytes),
@@ -1837,20 +1861,12 @@ fn collect_tool_payload(name: &str, value: &mut Value, round: &mut ChatToolRound
 fn attach_export_or_plan(value: &mut Value, round: &mut ChatToolRound) {
     match export::detach_file(value) {
         Ok(Some((filename, bytes))) => {
-            if export::can_attach_export(round.images.len(), round.files.len()) {
-                let used: Vec<&str> = round
-                    .files
-                    .iter()
-                    .map(|(name, _): &(String, Vec<u8>)| name.as_str())
-                    .collect();
-                let filename = export::unique_filename(&used, &filename);
-                if let Some(object) = value.as_object_mut() {
-                    object.insert("filename".into(), json!(filename.clone()));
-                }
-                round.files.push((filename, bytes));
-            } else {
-                *value = json!({"error": "Only 10 files can be attached to one reply."});
+            let used: Vec<&str> = round.files.iter().map(|(name, _)| name.as_str()).collect();
+            let filename = export::unique_filename(&used, &filename);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("filename".into(), json!(filename.clone()));
             }
+            round.files.push((filename, bytes));
         }
         Ok(None) => {}
         Err(error) => *value = json!({"error": error}),
@@ -6449,6 +6465,57 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn plan_continuation_requires_a_question_or_the_actual_plan() {
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let round = ChatToolRound {
+            phase: Some(PlanPhase::Continue),
+            questions: vec!["When?".into(), "Where?".into(), "Who?".into()],
+            ..Default::default()
+        };
+        assert!(plan_turn_needs_nudge(&round, false));
+        assert!(!plan_turn_needs_nudge(&round, true));
+        assert!(state
+            .finish_chat_attempt("Plan ready.".into(), round)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn plan_continuation_ignores_ordinary_exports() {
+        let mut round = ChatToolRound {
+            phase: Some(PlanPhase::Continue),
+            files: vec![("notes.md".into(), b"notes".to_vec())],
+            ..Default::default()
+        };
+        assert!(plan_turn_needs_nudge(&round, false));
+        round.plan_file = Some(0);
+        assert!(!plan_turn_needs_nudge(&round, false));
+    }
+
+    #[tokio::test]
+    async fn full_reply_blocks_plots_before_rendering_and_before_attachment() {
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let mut round = ChatToolRound {
+            files: (0..export::MAX_REPLY_ATTACHMENTS - 1)
+                .map(|i| (format!("{i}.md"), vec![1]))
+                .collect(),
+            images: vec![vec![1]],
+            ..Default::default()
+        };
+        let mut chart = json!({"image_png_base64":"iVBORw0KGgpoZWxsbw==","filename":"plot.png"});
+        collect_tool_payload("plot", &mut chart, &mut round);
+        assert!(chart.get("error").is_some() && chart["image_attached"] != true);
+        assert_eq!(round.images.len(), 1);
+        let call = json!({"function":{"name":"plot","arguments":"{}"}});
+        let attempt = state.attempts_for(None).into_iter().next().unwrap();
+        let result = state
+            .one_tool_content(&call, &attempt, &facts(), &mut round)
+            .await
+            .unwrap();
+        assert!(result.contains("Only 10 files"));
     }
 
     #[tokio::test]

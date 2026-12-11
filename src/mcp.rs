@@ -670,6 +670,7 @@ mod tests {
                 "plan_ask",
                 "channel_context",
                 "schedule_create",
+                "schedule_edit",
                 "schedule_list",
                 "schedule_cancel",
                 "generate_image",
@@ -813,7 +814,7 @@ mod tests {
         );
         assert_eq!(
             schedule["function"]["parameters"]["properties"]["repeat"]["enum"],
-            json!(["once", "daily"])
+            json!(["once", "daily", "weekdays", "weekly"])
         );
     }
 
@@ -873,7 +874,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 31);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 32);
         let channel_context = tools["result"]["tools"]
             .as_array()
             .unwrap()

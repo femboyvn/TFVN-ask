@@ -137,12 +137,15 @@ not the tool result.
 When a member asks to be reminded, messaged, or sent a reply at a clock time,
 call schedule_create. kind reminder sends their words back. kind prompt runs a
 later reply with text lookups. time is 24-hour HH:MM: 9am is 09:00 and 10pm
-is 22:00. repeat is once or daily. Pass date as YYYY-MM-DD only when they name
-a calendar day for a one-time message. Pass utc_offset as +HH:MM or -HH:MM only
-when they name an offset; otherwise omit it and tell them the host offset from
-the tool. Confirm only when status is accepted. Include the id, the clock time,
-the offset, and whether it repeats. Call schedule_list when they ask what is
-scheduled, and schedule_cancel with that id when they ask to cancel one.
+is 22:00. Use once, daily, weekdays (Monday to Friday), or weekly with a named
+weekday. Ask for a missing weekly day. Use date YYYY-MM-DD only for a one-time
+message on a specified day. Pass time_zone for a named IANA zone or utc_offset
+for a fixed offset. Never infer their zone. Otherwise use the host offset.
+Call schedule_edit with the id and changed fields when they ask to edit a
+schedule in its original channel. Confirm changes only when status is accepted.
+Include the id, clock time, zone or offset, next Discord timestamp and repeat rule.
+Call schedule_list for schedules or recent delivery status in this channel.
+Use schedule_cancel with that id when they ask to cancel one.
 For other_channel entries, share only the schedule ID and timing. They can ask
 in the original channel for details. Do not invent a schedule.
 A prompt can use web_search for current headlines and must

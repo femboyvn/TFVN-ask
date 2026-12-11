@@ -4,17 +4,32 @@
 //! after that attempt succeeds. A failed attempt retries from the original
 //! messages and does not leave a schedule behind.
 
+use jiff::{
+    tz::{Offset, TimeZone},
+    Timestamp,
+};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
+use time::{Date, Month, OffsetDateTime};
 
 const STATE_PATH: &str = ".knownsphere_schedules.json";
 const MAX_TEXT_CHARS: usize = 300;
 const MAX_SCHEDULES: usize = 8;
+const MAX_DELIVERIES: usize = 1024;
+pub const WEEKDAYS: [&str; 7] = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+const CALENDAR_ERROR: &str = "That clock time is outside the supported calendar.";
 const LEASE_SECONDS: i64 = 900;
 const RETRY_SECONDS: i64 = 60;
 const FAIL_LIMIT: u32 = 3;
@@ -62,6 +77,38 @@ pub enum Kind {
 pub enum Repeat {
     Once,
     Daily,
+    Weekdays,
+    Weekly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct Timing {
+    hour: u8,
+    minute: u8,
+    utc_offset_minutes: i32,
+    repeat: Repeat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    weekday: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_zone: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Delivery {
+    id: u64,
+    guild_id: u64,
+    channel_id: u64,
+    user_id: u64,
+    at_unix: i64,
+    status: DeliveryStatus,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DeliveryStatus {
+    Sent,
+    Retrying,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,10 +126,8 @@ pub struct Job {
     pub user_id: u64,
     pub kind: Kind,
     pub text: String,
-    pub hour: u8,
-    pub minute: u8,
-    pub utc_offset_minutes: i32,
-    pub repeat: Repeat,
+    #[serde(flatten)]
+    timing: Timing,
     /// Requested one-time occurrence, retained when next_unix moves to a retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     once_unix: Option<i64>,
@@ -97,17 +142,19 @@ pub struct Job {
 pub struct Draft {
     pub kind: Kind,
     pub text: String,
-    pub hour: u8,
-    pub minute: u8,
-    pub utc_offset_minutes: i32,
+    timing: Timing,
     pub offset_from_request: bool,
-    pub repeat: Repeat,
     pub next_unix: i64,
 }
 
 #[derive(Clone, Debug)]
 pub enum ToolRequest {
     Create(Draft),
+    Edit {
+        id: u64,
+        fields: Map<String, Value>,
+        now: i64,
+    },
     List,
     Cancel(u64),
 }
@@ -115,6 +162,10 @@ pub enum ToolRequest {
 #[derive(Clone, Debug)]
 pub enum Pending {
     Create(Job),
+    Edit {
+        previous: Box<Job>,
+        updated: Box<Job>,
+    },
     Cancel {
         id: u64,
         guild_id: u64,
@@ -130,6 +181,7 @@ pub struct Store {
     path: PathBuf,
     next_id: u64,
     jobs: Vec<Job>,
+    deliveries: Vec<Delivery>,
 }
 
 pub fn now_unix() -> i64 {
@@ -139,7 +191,7 @@ pub fn now_unix() -> i64 {
 pub fn is_schedule_tool(name: &str) -> bool {
     matches!(
         name,
-        "schedule_create" | "schedule_list" | "schedule_cancel"
+        "schedule_create" | "schedule_edit" | "schedule_list" | "schedule_cancel"
     )
 }
 
@@ -186,6 +238,7 @@ pub fn parse_tool(
             host_offset_minutes,
             now_unix,
         )?)),
+        "schedule_edit" => parse_edit(object, now_unix),
         "schedule_list" => {
             parse_list(object)?;
             Ok(ToolRequest::List)
@@ -201,11 +254,12 @@ impl Store {
     }
 
     pub fn open(path: PathBuf) -> Self {
-        let (next_id, jobs) = load_file(&path);
+        let (next_id, jobs, deliveries) = load_file(&path);
         Self {
             path,
             next_id,
             jobs,
+            deliveries,
         }
     }
 
@@ -217,6 +271,7 @@ impl Store {
     ) -> Result<Value, String> {
         match request {
             ToolRequest::List => self.list_for(owner, ops),
+            ToolRequest::Edit { id, fields, now } => self.stage_edit(id, fields, now, owner, ops),
             ToolRequest::Cancel(id) => self.stage_cancel(id, owner, ops),
             ToolRequest::Create(draft) => self.stage_create(draft, owner, ops),
         }
@@ -274,10 +329,29 @@ impl Store {
         if self.jobs[index].lease_unix != Some(lease) {
             return Ok(FireUpdate { tell_member: false });
         }
-        let previous = self.jobs.clone();
-        let tell_member = resolve_fire(&mut self.jobs, index, now, ok)?;
-        if let Err(error) = self.save() {
-            self.jobs = previous;
+        let mut next = self.jobs.clone();
+        let tell_member = resolve_fire(&mut next, index, now, ok)?;
+        let job = &self.jobs[index];
+        self.deliveries.push(Delivery {
+            id,
+            guild_id: job.guild_id,
+            channel_id: job.channel_id,
+            user_id: job.user_id,
+            at_unix: now,
+            status: if ok {
+                DeliveryStatus::Sent
+            } else if tell_member {
+                DeliveryStatus::Failed
+            } else {
+                DeliveryStatus::Retrying
+            },
+        });
+        let evicted = (self.deliveries.len() > MAX_DELIVERIES).then(|| self.deliveries.remove(0));
+        if let Err(error) = self.replace_jobs(next) {
+            self.deliveries.pop();
+            if let Some(old) = evicted {
+                self.deliveries.insert(0, old);
+            }
             return Err(error);
         }
         Ok(FireUpdate { tell_member })
@@ -286,10 +360,61 @@ impl Store {
     fn list_for(&self, owner: Owner, ops: &[Pending]) -> Result<Value, String> {
         let mut jobs = member_jobs(&preview(&self.jobs, ops)?, owner);
         jobs.sort_by_key(|job| (job.next_unix, job.id));
+        let recent = self
+            .deliveries
+            .iter()
+            .rev()
+            .filter(|d| {
+                (d.guild_id, d.channel_id, d.user_id)
+                    == (owner.guild_id, owner.channel_id, owner.user_id)
+            })
+            .take(10)
+            .map(|d| json!({"id":d.id,"at_unix":d.at_unix,"status":d.status}))
+            .collect::<Vec<_>>();
         Ok(json!({
             "status": "accepted",
+            "recent_deliveries": recent,
             "schedules": jobs.iter().map(|job| public_job(job, owner.channel_id)).collect::<Vec<_>>(),
         }))
+    }
+
+    fn stage_edit(
+        &self,
+        id: u64,
+        fields: Map<String, Value>,
+        now: i64,
+        owner: Owner,
+        ops: &mut Vec<Pending>,
+    ) -> Result<Value, String> {
+        let current = preview(&self.jobs, ops)?;
+        let previous = current
+            .iter()
+            .find(|job| {
+                job.id == id
+                    && same_member(job, owner.guild_id, owner.user_id)
+                    && job.channel_id == owner.channel_id
+            })
+            .ok_or("No schedule with that id here. Edit it in the original channel.")?;
+        if previous.lease_unix.is_some_and(|lease| lease > now) {
+            return Err("That schedule is being delivered. Try again shortly.".into());
+        }
+        let explicit_zone = fields.contains_key("utc_offset") || fields.contains_key("time_zone");
+        let updated = edit_job(previous, fields, now)?;
+        if current
+            .iter()
+            .any(|job| job.id != id && same_identity(job, &updated))
+        {
+            return Err("Another schedule already matches that edit.".into());
+        }
+        let mut result = accepted_job(&updated, true, explicit_zone);
+        if !explicit_zone {
+            result["offset_source"] = json!("existing");
+        }
+        ops.push(Pending::Edit {
+            previous: Box::new(previous.clone()),
+            updated: Box::new(updated),
+        });
+        Ok(result)
     }
 
     fn stage_cancel(
@@ -320,10 +445,7 @@ impl Store {
     ) -> Result<Value, String> {
         let current = preview(&self.jobs, ops)?;
         if let Some(existing) = current.iter().find(|job| same_request(job, owner, &draft)) {
-            if let Some(value) = update_live_pending(ops, existing.id, &draft) {
-                return Ok(value);
-            }
-            let job = refreshed(existing, draft.next_unix);
+            let job = job_from(existing.id, owner, &draft);
             let value = accepted_job(&job, true, draft.offset_from_request);
             ops.push(Pending::Create(job));
             return Ok(value);
@@ -363,8 +485,10 @@ impl Store {
     fn save(&self) -> Result<(), String> {
         let mut jobs = self.jobs.clone();
         jobs.sort_by_key(|job| job.id);
-        let mut bytes = serde_json::to_vec_pretty(&json!({"next_id": self.next_id, "jobs": jobs}))
-            .map_err(|error| error.to_string())?;
+        let mut bytes = serde_json::to_vec_pretty(
+            &json!({"next_id": self.next_id, "jobs": jobs, "deliveries":self.deliveries}),
+        )
+        .map_err(|error| error.to_string())?;
         bytes.push(b'\n');
         let mut temp = self.path.as_os_str().to_os_string();
         temp.push(".tmp");
@@ -375,35 +499,6 @@ impl Store {
     }
 }
 
-fn update_live_pending(ops: &mut [Pending], id: u64, draft: &Draft) -> Option<Value> {
-    let index = ops.iter().rposition(|op| match op {
-        Pending::Create(job) => job.id == id,
-        Pending::Cancel { .. } => false,
-    })?;
-    let cancelled_later = ops[index + 1..].iter().any(|op| match op {
-        Pending::Cancel { id: cancel_id, .. } => *cancel_id == id,
-        Pending::Create(_) => false,
-    });
-    if cancelled_later {
-        return None;
-    }
-    let Pending::Create(job) = &mut ops[index] else {
-        return None;
-    };
-    job.next_unix = draft.next_unix;
-    job.failures = 0;
-    job.lease_unix = None;
-    Some(accepted_job(job, true, draft.offset_from_request))
-}
-
-fn refreshed(existing: &Job, next_unix: i64) -> Job {
-    let mut job = existing.clone();
-    job.next_unix = next_unix;
-    job.failures = 0;
-    job.lease_unix = None;
-    job
-}
-
 fn job_from(id: u64, owner: Owner, draft: &Draft) -> Job {
     Job {
         id,
@@ -412,11 +507,8 @@ fn job_from(id: u64, owner: Owner, draft: &Draft) -> Job {
         user_id: owner.user_id,
         kind: draft.kind,
         text: draft.text.clone(),
-        hour: draft.hour,
-        minute: draft.minute,
-        utc_offset_minutes: draft.utc_offset_minutes,
-        repeat: draft.repeat,
-        once_unix: (draft.repeat == Repeat::Once).then_some(draft.next_unix),
+        timing: draft.timing.clone(),
+        once_unix: (draft.timing.repeat == Repeat::Once).then_some(draft.next_unix),
         next_unix: draft.next_unix,
         failures: 0,
         lease_unix: None,
@@ -433,12 +525,12 @@ fn resolve_fire(jobs: &mut Vec<Job>, index: usize, now: i64, ok: bool) -> Result
 }
 
 fn advance_success(jobs: &mut Vec<Job>, index: usize, now: i64) -> Result<(), String> {
-    if jobs[index].repeat == Repeat::Once {
+    if jobs[index].timing.repeat == Repeat::Once {
         jobs.remove(index);
         return Ok(());
     }
     let job = &mut jobs[index];
-    job.next_unix = next_clock(now, job.hour, job.minute, job.utc_offset_minutes, None)?;
+    job.next_unix = job.timing.next_clock(now, None)?;
     job.failures = 0;
     job.lease_unix = None;
     Ok(())
@@ -451,12 +543,12 @@ fn advance_failure(jobs: &mut Vec<Job>, index: usize, now: i64) -> Result<bool, 
         jobs[index].next_unix = now.saturating_add(RETRY_SECONDS);
         return Ok(false);
     }
-    if jobs[index].repeat == Repeat::Once {
+    if jobs[index].timing.repeat == Repeat::Once {
         jobs.remove(index);
         return Ok(true);
     }
     let job = &mut jobs[index];
-    job.next_unix = next_clock(now, job.hour, job.minute, job.utc_offset_minutes, None)?;
+    job.next_unix = job.timing.next_clock(now, None)?;
     job.failures = 0;
     Ok(true)
 }
@@ -473,6 +565,20 @@ fn apply_one(jobs: &mut Vec<Job>, op: &Pending) -> Result<(), String> {
             });
             Ok(())
         }
+        Pending::Edit { previous, updated } => {
+            if jobs
+                .iter()
+                .any(|job| job.id != previous.id && same_identity(job, updated))
+            {
+                return Err("Another schedule already matches that edit.".into());
+            }
+            let current = jobs
+                .iter_mut()
+                .find(|job| **job == **previous)
+                .ok_or("The schedule changed before the edit was saved.")?;
+            *current = (**updated).clone();
+            Ok(())
+        }
         Pending::Create(job) => insert_or_replace(jobs, job),
     }
 }
@@ -480,7 +586,7 @@ fn apply_one(jobs: &mut Vec<Job>, op: &Pending) -> Result<(), String> {
 fn insert_or_replace(jobs: &mut Vec<Job>, job: &Job) -> Result<(), String> {
     if let Some(existing) = jobs.iter_mut().find(|current| same_identity(current, job)) {
         let id = existing.id;
-        *existing = refreshed(job, job.next_unix);
+        *existing = job.clone();
         existing.id = id;
         return Ok(());
     }
@@ -523,10 +629,8 @@ fn same_request(job: &Job, owner: Owner, draft: &Draft) -> bool {
         && job.channel_id == owner.channel_id
         && job.kind == draft.kind
         && job.text == draft.text
-        && job.hour == draft.hour
-        && job.minute == draft.minute
-        && job.utc_offset_minutes == draft.utc_offset_minutes
-        && same_occurrence(job, draft.repeat, Some(draft.next_unix))
+        && job.timing.matches(&draft.timing)
+        && same_occurrence(job, draft.timing.repeat, Some(draft.next_unix))
 }
 
 fn same_identity(left: &Job, right: &Job) -> bool {
@@ -534,15 +638,13 @@ fn same_identity(left: &Job, right: &Job) -> bool {
         && left.channel_id == right.channel_id
         && left.kind == right.kind
         && left.text == right.text
-        && left.hour == right.hour
-        && left.minute == right.minute
-        && left.utc_offset_minutes == right.utc_offset_minutes
-        && same_occurrence(left, right.repeat, right.once_unix)
+        && left.timing.matches(&right.timing)
+        && same_occurrence(left, right.timing.repeat, right.once_unix)
 }
 
 fn same_occurrence(existing: &Job, repeat: Repeat, requested_unix: Option<i64>) -> bool {
-    existing.repeat == repeat
-        && (repeat == Repeat::Daily
+    existing.timing.repeat == repeat
+        && (repeat != Repeat::Once
             || (requested_unix.is_some() && existing.once_unix == requested_unix))
 }
 
@@ -566,13 +668,19 @@ fn accepted_job(job: &Job, replaced: bool, offset_from_request: bool) -> Value {
 fn public_job(job: &Job, channel_id: u64) -> Value {
     let mut value = json!({
         "id": job.id,
-        "repeat": repeat_name(job.repeat),
-        "time": format_clock(job.hour, job.minute),
-        "utc_offset": format_offset(job.utc_offset_minutes),
+        "repeat": repeat_name(job.timing.repeat),
+        "time": format_clock(job.timing.hour, job.timing.minute),
+        "utc_offset": format_offset(job.timing.utc_offset_minutes),
         "next_unix": job.next_unix,
         "discord_time": format!("<t:{}:F>", job.next_unix),
     });
+    if let Some(day) = &job.timing.weekday {
+        value["weekday"] = json!(day);
+    }
     if job.channel_id == channel_id {
+        if let Some(zone) = &job.timing.time_zone {
+            value["time_zone"] = json!(zone);
+        }
         value["kind"] = json!(kind_name(job.kind));
         value["channel_id"] = json!(job.channel_id);
         value["text"] = json!(job.text);
@@ -593,6 +701,8 @@ fn repeat_name(repeat: Repeat) -> &'static str {
     match repeat {
         Repeat::Once => "once",
         Repeat::Daily => "daily",
+        Repeat::Weekdays => "weekdays",
+        Repeat::Weekly => "weekly",
     }
 }
 
@@ -613,28 +723,155 @@ fn parse_create(
 ) -> Result<Draft, String> {
     reject_unknown(
         object,
-        &["kind", "text", "time", "repeat", "date", "utc_offset"],
+        &[
+            "kind",
+            "text",
+            "time",
+            "repeat",
+            "date",
+            "utc_offset",
+            "time_zone",
+            "weekday",
+        ],
     )?;
     let kind = parse_kind(require_str(object, "kind")?)?;
     let text = clean_text(require_str(object, "text")?)?;
     let (hour, minute) = parse_clock(require_str(object, "time")?)?;
     let repeat = parse_repeat(require_str(object, "repeat")?)?;
     let date = optional_date(object)?;
-    if repeat == Repeat::Daily && date.is_some() {
-        return Err("A daily schedule uses the clock time, not a date.".into());
-    }
     let (utc_offset_minutes, offset_from_request) = optional_offset(object, host_offset)?;
-    let next_unix = next_clock(now_unix, hour, minute, utc_offset_minutes, date)?;
-    Ok(Draft {
-        kind,
-        text,
+    let time_zone = optional_text(object, "time_zone")?;
+    if time_zone.is_some() && offset_from_request {
+        return Err("Choose either a time zone or a UTC offset.".into());
+    }
+    let weekday = optional_text(object, "weekday")?.map(|day| day.to_ascii_lowercase());
+    let mut timing = Timing {
         hour,
         minute,
         utc_offset_minutes,
-        offset_from_request,
         repeat,
+        time_zone,
+        weekday,
+    };
+    timing.validate()?;
+    let next_unix = timing.next_clock(now_unix, date)?;
+    Ok(Draft {
+        kind,
+        text,
+        offset_from_request: offset_from_request || timing.time_zone.is_some(),
+        timing,
         next_unix,
     })
+}
+
+fn optional_text(object: &Map<String, Value>, field: &str) -> Result<Option<String>, String> {
+    object
+        .get(field)
+        .map(|_| require_str(object, field).map(|s| s.trim().to_owned()))
+        .transpose()
+}
+
+fn parse_edit(object: &Map<String, Value>, now: i64) -> Result<ToolRequest, String> {
+    reject_unknown(
+        object,
+        &[
+            "id",
+            "kind",
+            "text",
+            "time",
+            "repeat",
+            "date",
+            "weekday",
+            "utc_offset",
+            "time_zone",
+        ],
+    )?;
+    let id = parse_id(object.get("id").ok_or("Missing schedule id.")?)?;
+    let mut fields = object.clone();
+    fields.remove("id");
+    if fields.is_empty() {
+        return Err("Supply at least one change.".into());
+    }
+    // Check supplied fields here. The stored schedule supplies the rest at staging.
+    if let Some(value) = optional_text(object, "kind")? {
+        parse_kind(&value)?;
+    }
+    if let Some(value) = optional_text(object, "text")? {
+        clean_text(&value)?;
+    }
+    if let Some(value) = optional_text(object, "time")? {
+        parse_clock(&value)?;
+    }
+    let repeat = optional_text(object, "repeat")?
+        .map(|s| parse_repeat(&s))
+        .transpose()?;
+    if let Some(day) = optional_text(object, "weekday")? {
+        if !WEEKDAYS.contains(&day.to_ascii_lowercase().as_str())
+            || repeat.is_some_and(|r| r != Repeat::Weekly)
+        {
+            return Err("Supply a weekday for a weekly schedule.".into());
+        }
+    }
+    if optional_date(object)?.is_some() && repeat.is_some_and(|r| r != Repeat::Once) {
+        return Err("Only a one-time schedule takes a date.".into());
+    }
+    let (_, has_offset) = optional_offset(object, 0)?;
+    if let Some(zone) = optional_text(object, "time_zone")? {
+        if has_offset {
+            return Err("Choose either a time zone or a UTC offset.".into());
+        }
+        named_zone(&zone)?;
+    }
+    Ok(ToolRequest::Edit { id, fields, now })
+}
+
+fn edit_job(previous: &Job, mut fields: Map<String, Value>, now: i64) -> Result<Job, String> {
+    let mut job = previous.clone();
+    if let Some(text) = optional_text(&fields, "text")? {
+        job.text = clean_text(&text)?;
+    }
+    if let Some(kind) = optional_text(&fields, "kind")? {
+        job.kind = parse_kind(&kind)?;
+    }
+    if fields
+        .keys()
+        .all(|key| matches!(key.as_str(), "text" | "kind"))
+    {
+        return Ok(job);
+    }
+    let old = &previous.timing;
+    fields.entry("text").or_insert_with(|| json!(job.text));
+    fields.entry("kind").or_insert_with(|| json!(job.kind));
+    fields
+        .entry("time")
+        .or_insert_with(|| json!(format_clock(old.hour, old.minute)));
+    fields.entry("repeat").or_insert_with(|| json!(old.repeat));
+    if fields["repeat"] == "weekly" {
+        if let Some(day) = &old.weekday {
+            fields.entry("weekday").or_insert_with(|| json!(day));
+        }
+    }
+    if !fields.contains_key("utc_offset") {
+        if let Some(zone) = &old.time_zone {
+            fields.entry("time_zone").or_insert_with(|| json!(zone));
+        }
+    }
+    if fields["repeat"] == "once" && old.repeat == Repeat::Once && !fields.contains_key("date") {
+        let original = previous.once_unix.unwrap_or(previous.next_unix);
+        let stamp = Timestamp::from_second(original).map_err(|_| CALENDAR_ERROR)?;
+        let date = old.zone()?.to_datetime(stamp).date();
+        fields.insert("date".into(), json!(date.to_string()));
+    }
+    let draft = parse_create(&fields, old.utc_offset_minutes, now)?;
+    Ok(job_from(
+        previous.id,
+        Owner {
+            guild_id: previous.guild_id,
+            channel_id: previous.channel_id,
+            user_id: previous.user_id,
+        },
+        &draft,
+    ))
 }
 
 fn parse_list(object: &Map<String, Value>) -> Result<(), String> {
@@ -681,7 +918,9 @@ fn parse_repeat(text: &str) -> Result<Repeat, String> {
     match text.trim() {
         "once" => Ok(Repeat::Once),
         "daily" => Ok(Repeat::Daily),
-        _ => Err("Schedule repeat must be once or daily.".into()),
+        "weekdays" => Ok(Repeat::Weekdays),
+        "weekly" => Ok(Repeat::Weekly),
+        _ => Err("Schedule repeat must be once, daily, weekdays or weekly.".into()),
     }
 }
 
@@ -855,68 +1094,109 @@ fn split_offset_parts(text: &str) -> Result<(i32, i32), String> {
     Ok((hour, minute))
 }
 
-fn next_clock(
-    now_unix: i64,
-    hour: u8,
-    minute: u8,
-    offset_minutes: i32,
-    date: Option<Date>,
-) -> Result<i64, String> {
-    let offset = UtcOffset::from_whole_seconds(offset_minutes * 60)
-        .map_err(|_| "UTC offset must be from -12:00 through +14:00.".to_owned())?;
-    let now = OffsetDateTime::from_unix_timestamp(now_unix)
-        .map_err(|_| "That clock time is outside the supported calendar.".to_owned())?
-        .to_offset(offset);
-    let clock = Time::from_hms(hour, minute, 0).map_err(|_| clock_error())?;
-    let target = date.unwrap_or_else(|| now.date());
-    let when = target
-        .with_time(clock)
-        .assume_offset(offset)
-        .unix_timestamp();
-    if date.is_some() {
-        return future_stamp(when, now_unix);
+fn named_zone(name: &str) -> Result<TimeZone, String> {
+    if name.len() <= 100 && (name == "UTC" || name.contains('/')) {
+        if let Ok(zone) = TimeZone::get(name) {
+            if !zone.is_unknown() {
+                return Ok(zone);
+            }
+        }
     }
-    if when > now_unix {
-        return Ok(when);
-    }
-    let next_day = target
-        .next_day()
-        .ok_or("That clock time is outside the supported calendar.")?;
-    future_stamp(
-        next_day
-            .with_time(clock)
-            .assume_offset(offset)
-            .unix_timestamp(),
-        now_unix,
-    )
+    Err("Use a named time zone such as Asia/Bangkok or a UTC offset.".into())
 }
 
-fn future_stamp(when: i64, now_unix: i64) -> Result<i64, String> {
-    if when <= now_unix {
-        Err("That time has already passed.".into())
-    } else {
-        Ok(when)
+impl Timing {
+    fn validate(&self) -> Result<(), String> {
+        match (self.repeat, self.weekday.as_deref()) {
+            (Repeat::Weekly, Some(day)) if WEEKDAYS.contains(&day) => (),
+            (Repeat::Weekly, _) => {
+                return Err("Weekly schedules need a weekday such as monday.".into())
+            }
+            (_, Some(_)) => return Err("Only a weekly schedule takes a weekday.".into()),
+            _ => (),
+        }
+        self.zone()?;
+        Ok(())
+    }
+
+    fn zone(&self) -> Result<TimeZone, String> {
+        if let Some(name) = &self.time_zone {
+            return named_zone(name);
+        }
+        let seconds = self
+            .utc_offset_minutes
+            .checked_mul(60)
+            .ok_or(CALENDAR_ERROR)?;
+        Offset::from_seconds(seconds)
+            .map(TimeZone::fixed)
+            .map_err(|_| CALENDAR_ERROR.into())
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.hour == other.hour
+            && self.minute == other.minute
+            && self.weekday == other.weekday
+            && self.time_zone == other.time_zone
+            && (self.time_zone.is_some() || self.utc_offset_minutes == other.utc_offset_minutes)
+    }
+
+    fn next_clock(&mut self, now: i64, date: Option<Date>) -> Result<i64, String> {
+        if date.is_some() && self.repeat != Repeat::Once {
+            return Err("Only a one-time schedule takes a date.".into());
+        }
+        let zone = self.zone()?;
+        let instant = Timestamp::from_second(now).map_err(|_| CALENDAR_ERROR)?;
+        let mut day = match date {
+            Some(d) => jiff::civil::Date::new(d.year() as i16, d.month() as i8, d.day() as i8)
+                .map_err(|_| date_error())?,
+            None => zone.to_datetime(instant).date(),
+        };
+        // Advance local calendar days so a clock change never shifts the following occurrence.
+        for _ in 0..=7 {
+            let index = day.weekday().to_monday_zero_offset() as usize;
+            let eligible = match self.repeat {
+                Repeat::Once | Repeat::Daily => true,
+                Repeat::Weekdays => index < 5,
+                Repeat::Weekly => self.weekday.as_deref() == Some(WEEKDAYS[index]),
+            };
+            if eligible {
+                let local = day.at(self.hour as i8, self.minute as i8, 0, 0);
+                // A skipped clock time moves forward by the gap. A repeated time runs once, at its first occurrence.
+                let when = zone.to_timestamp(local).map_err(|_| CALENDAR_ERROR)?;
+                if when > instant {
+                    self.utc_offset_minutes = zone.to_offset(when).seconds() / 60;
+                    return Ok(when.as_second());
+                }
+                if date.is_some() {
+                    return Err("That time has already passed.".into());
+                }
+            }
+            day = day.tomorrow().map_err(|_| CALENDAR_ERROR)?;
+        }
+        Err("No matching weekday.".into())
     }
 }
 
-fn load_file(path: &Path) -> (u64, Vec<Job>) {
+fn load_file(path: &Path) -> (u64, Vec<Job>, Vec<Delivery>) {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return (0, Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (0, Vec::new(), Vec::new())
+        }
         Err(error) => {
             eprintln!("Could not load {}: {error}", path.display());
-            return (0, Vec::new());
+            return (0, Vec::new(), Vec::new());
         }
     };
     let root = match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(root)) => root,
         Ok(_) => {
             eprintln!("Could not load {}: expected an object", path.display());
-            return (0, Vec::new());
+            return (0, Vec::new(), Vec::new());
         }
         Err(error) => {
             eprintln!("Could not load {}: {error}", path.display());
-            return (0, Vec::new());
+            return (0, Vec::new(), Vec::new());
         }
     };
     let next_id = root.get("next_id").and_then(Value::as_u64).unwrap_or(0);
@@ -930,22 +1210,33 @@ fn load_file(path: &Path) -> (u64, Vec<Job>) {
         }
     }
     let next_id = jobs.iter().map(|job| job.id).fold(next_id, u64::max);
-    (next_id, jobs)
+    let mut deliveries: Vec<Delivery> = root
+        .get("deliveries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(|row| serde_json::from_value(row.clone()).ok())
+        .take(MAX_DELIVERIES)
+        .collect();
+    deliveries.reverse();
+    (next_id, jobs, deliveries)
 }
 
 fn job_from_row(row: &Value) -> Option<Job> {
     let mut job = serde_json::from_value::<Job>(row.clone()).ok()?;
     // On legacy rows next_unix still holds the requested time until the first retry.
-    if job.repeat == Repeat::Once && job.once_unix.is_none() && job.failures == 0 {
+    if job.timing.repeat == Repeat::Once && job.once_unix.is_none() && job.failures == 0 {
         job.once_unix = Some(job.next_unix);
     }
     if job.id == 0
         || job.guild_id == 0
         || job.channel_id == 0
         || job.user_id == 0
-        || job.hour > 23
-        || job.minute > 59
-        || !(MIN_OFFSET_MINUTES..=MAX_OFFSET_MINUTES).contains(&job.utc_offset_minutes)
+        || job.timing.validate().is_err()
+        || job.timing.hour > 23
+        || job.timing.minute > 59
+        || !(MIN_OFFSET_MINUTES..=MAX_OFFSET_MINUTES).contains(&job.timing.utc_offset_minutes)
         || job.text.is_empty()
         || job.text.chars().count() > MAX_TEXT_CHARS
         || job.next_unix <= 0
@@ -963,6 +1254,7 @@ fn save_error(path: &Path, error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::{Time, UtcOffset};
 
     fn owner() -> Owner {
         Owner {
@@ -1145,11 +1437,11 @@ mod tests {
         let ToolRequest::Create(draft) = request else {
             panic!("create");
         };
-        assert_eq!(draft.hour, 9);
-        assert_eq!(draft.minute, 0);
-        assert_eq!(draft.utc_offset_minutes, 420);
+        assert_eq!(draft.timing.hour, 9);
+        assert_eq!(draft.timing.minute, 0);
+        assert_eq!(draft.timing.utc_offset_minutes, 420);
         assert!(draft.offset_from_request);
-        assert_eq!(draft.repeat, Repeat::Daily);
+        assert_eq!(draft.timing.repeat, Repeat::Daily);
         assert_eq!(
             draft.next_unix,
             local_unix(2026, Month::November, 15, 9, 0, 420)
@@ -1160,6 +1452,238 @@ mod tests {
         assert!(parse_clock("12am").is_ok());
         assert_eq!(parse_clock("12:15pm").unwrap(), (12, 15));
         assert_eq!(parse_clock("12am").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn schedule_weekdays_and_weekly_follow_the_local_clock_across_dst() {
+        let now = local_unix(2026, Month::March, 6, 8, 0, -300);
+        let (mut store, path) = temp_store();
+        let mut ops = Vec::new();
+        for repeat in ["weekdays", "weekly"] {
+            let mut args = reminder("commute", "09:00", repeat);
+            args["time_zone"] = json!("America/New_York");
+            if repeat == "weekly" {
+                args["weekday"] = json!("friday");
+            }
+            let request = parse_tool("schedule_create", &args, 0, now).unwrap();
+            let accepted = store.stage(request, owner(), &mut ops).unwrap();
+            assert_eq!(accepted["utc_offset"], "-05:00");
+        }
+        store.apply(&ops).unwrap();
+        let friday = now + 3600;
+        let due = store.claim_due(friday).unwrap();
+        assert_eq!(due.len(), 2);
+        for job in due {
+            store
+                .finish_fire(job.id, job.lease_unix.unwrap(), friday, true)
+                .unwrap();
+        }
+        let reopened = Store::open(path.clone());
+        let list = reopened.list_for(owner(), &[]).unwrap();
+        let jobs = &list["schedules"];
+        assert_eq!(
+            jobs[0]["next_unix"],
+            local_unix(2026, Month::March, 9, 9, 0, -240)
+        );
+        assert_eq!(
+            jobs[1]["next_unix"],
+            local_unix(2026, Month::March, 13, 9, 0, -240)
+        );
+        assert_eq!(jobs[1]["weekday"], "friday");
+        assert_eq!(jobs[1]["time_zone"], "America/New_York");
+        assert_eq!(jobs[1]["utc_offset"], "-04:00");
+        let other = reopened
+            .list_for(
+                Owner {
+                    channel_id: 22,
+                    ..owner()
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(other["schedules"][0].get("time_zone").is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schedule_clock_handles_skipped_and_repeated_hours_once() {
+        let mut timing = Timing {
+            hour: 2,
+            minute: 30,
+            utc_offset_minutes: 0,
+            repeat: Repeat::Daily,
+            weekday: None,
+            time_zone: Some("America/New_York".into()),
+        };
+        let spring = local_unix(2026, Month::March, 8, 0, 0, -300);
+        let gap = timing.next_clock(spring, None).unwrap();
+        assert_eq!(gap, local_unix(2026, Month::March, 8, 3, 30, -240));
+        assert_eq!(
+            timing.next_clock(gap, None).unwrap(),
+            local_unix(2026, Month::March, 9, 2, 30, -240)
+        );
+        timing.hour = 1;
+        let fall = local_unix(2026, Month::November, 1, 0, 0, -240);
+        let fold = timing.next_clock(fall, None).unwrap();
+        assert_eq!(fold, local_unix(2026, Month::November, 1, 1, 30, -240));
+        assert_eq!(
+            timing.next_clock(fold, None).unwrap(),
+            local_unix(2026, Month::November, 2, 1, 30, -300)
+        );
+    }
+
+    #[test]
+    fn schedule_refreshed_after_offset_change_reports_the_new_offset() {
+        let (mut store, path) = temp_store();
+        let mut ops = Vec::new();
+        let mut args = reminder("work", "09:00", "daily");
+        args["time_zone"] = json!("America/New_York");
+        let mut ids = Vec::new();
+        let mut offsets = Vec::new();
+        for (day, offset) in [(6, -300), (9, -240)] {
+            let now = local_unix(2026, Month::March, day, 8, 0, offset);
+            let request = parse_tool("schedule_create", &args, 0, now).unwrap();
+            let value = store.stage(request, owner(), &mut ops).unwrap();
+            store.apply(&ops).unwrap();
+            ops.clear();
+            ids.push(value["id"].clone());
+            offsets.push(value["utc_offset"].clone());
+        }
+        fs::remove_file(path).unwrap();
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(offsets, ["-05:00", "-04:00"]);
+    }
+
+    #[test]
+    fn schedule_edit_preserves_one_time_date_owner_and_id_and_rejects_stale_edits() {
+        let now = local_unix(2026, Month::November, 15, 8, 0, 420);
+        let (mut store, path) = temp_store();
+        let mut ops = vec![];
+        let created = store
+            .stage(dated_reminder("2026-11-19", now), owner(), &mut ops)
+            .unwrap();
+        store.apply(&ops).unwrap();
+        ops.clear();
+        let id = created["id"].as_u64().unwrap();
+        let edit = parse_tool(
+            "schedule_edit",
+            &json!({"id":id,"text":"new words","time":"11:00"}),
+            0,
+            now,
+        )
+        .unwrap();
+        for other in [
+            Owner {
+                user_id: 31,
+                ..owner()
+            },
+            Owner {
+                guild_id: 11,
+                ..owner()
+            },
+            Owner {
+                channel_id: 21,
+                ..owner()
+            },
+        ] {
+            assert!(store.stage(edit.clone(), other, &mut ops).is_err());
+        }
+        let edited = store.stage(edit, owner(), &mut ops).unwrap();
+        assert_eq!(edited["id"], id);
+        assert_eq!(
+            edited["next_unix"],
+            local_unix(2026, Month::November, 19, 11, 0, 420)
+        );
+        assert_eq!(
+            store.list_for(owner(), &[]).unwrap()["schedules"][0]["text"],
+            "stretch"
+        );
+        assert_eq!(
+            store.list_for(owner(), &ops).unwrap()["schedules"][0]["text"],
+            "new words"
+        );
+        store.apply(&ops).unwrap();
+        let mut reopened = Store::open(path.clone());
+        assert_eq!(reopened.jobs.len(), 1);
+        assert_eq!(reopened.jobs[0].text, "new words");
+        assert!(reopened.apply(&ops).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schedule_delivery_history_survives_completion_and_hides_content() {
+        let now = local_unix(2026, Month::March, 1, 8, 0, 0);
+        let (mut store, path) = temp_store();
+        let mut ops = vec![];
+        let request = parse_tool(
+            "schedule_create",
+            &reminder("personal", "09:00", "once"),
+            0,
+            now,
+        )
+        .unwrap();
+        store.stage(request, owner(), &mut ops).unwrap();
+        store.apply(&ops).unwrap();
+        for attempt in 0..FAIL_LIMIT {
+            let when = now + 3600 + i64::from(attempt) * RETRY_SECONDS;
+            let job = store.claim_due(when).unwrap().remove(0);
+            store
+                .finish_fire(job.id, job.lease_unix.unwrap(), when, false)
+                .unwrap();
+        }
+        let reopened = Store::open(path.clone());
+        let list = reopened.list_for(owner(), &[]).unwrap();
+        assert_eq!(list["schedules"], json!([]));
+        let recent = &list["recent_deliveries"];
+        assert_eq!(recent[0]["status"], "failed");
+        assert_eq!(recent[1]["status"], "retrying");
+        assert!(!recent.to_string().contains("personal"));
+        for other in [
+            Owner {
+                user_id: 31,
+                ..owner()
+            },
+            Owner {
+                guild_id: 11,
+                ..owner()
+            },
+            Owner {
+                channel_id: 21,
+                ..owner()
+            },
+        ] {
+            assert_eq!(
+                reopened.list_for(other, &[]).unwrap()["recent_deliveries"],
+                json!([])
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schedule_edit_and_recurrence_reject_invalid_combinations() {
+        for args in [
+            json!({"id":1}),
+            json!({"id":1,"text":null}),
+            json!({"id":0,"text":"abc"}),
+            json!({"id":1,"channel_id":4}),
+            json!({"id":1,"time":"25:00"}),
+        ] {
+            assert!(parse_tool("schedule_edit", &args, 0, 1_700_000_000).is_err());
+        }
+        for fields in [
+            json!({"time_zone":"Unknown/City"}),
+            json!({"time_zone":"Europe/Paris","utc_offset":"+01:00"}),
+            json!({"weekday":"sunday"}),
+            json!({"repeat":"weekly","weekday":"everyday"}),
+            json!({"repeat":"weekdays","date":"2028-01-01"}),
+        ] {
+            let mut args = reminder("test", "09:00", "daily");
+            args.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            assert!(parse_tool("schedule_create", &args, 0, 1_700_000_000).is_err());
+        }
     }
 
     #[test]
@@ -1175,11 +1699,19 @@ mod tests {
     #[test]
     fn next_clock_uses_tomorrow_after_the_local_time() {
         let now = local_unix(2026, Month::November, 15, 10, 0, 420);
-        let next = next_clock(now, 9, 0, 420, None).unwrap();
+        let mut timing = Timing {
+            hour: 9,
+            minute: 0,
+            utc_offset_minutes: 420,
+            repeat: Repeat::Once,
+            time_zone: None,
+            weekday: None,
+        };
+        let next = timing.next_clock(now, None).unwrap();
         assert_eq!(next, local_unix(2026, Month::November, 16, 9, 0, 420));
         let past = Date::from_calendar_date(2020, Month::January, 1).unwrap();
         assert_eq!(
-            next_clock(now, 9, 0, 420, Some(past)).unwrap_err(),
+            timing.next_clock(now, Some(past)).unwrap_err(),
             "That time has already passed."
         );
     }
@@ -1409,7 +1941,7 @@ mod tests {
         let once_id = store
             .jobs
             .iter()
-            .find(|job| job.repeat == Repeat::Once)
+            .find(|job| job.timing.repeat == Repeat::Once)
             .unwrap()
             .id;
         store
@@ -1438,7 +1970,7 @@ mod tests {
         let daily = store
             .jobs
             .iter_mut()
-            .find(|job| job.repeat == Repeat::Daily)
+            .find(|job| job.timing.repeat == Repeat::Daily)
             .unwrap();
         daily.next_unix = 10;
         let due = store.claim_due(at).unwrap();

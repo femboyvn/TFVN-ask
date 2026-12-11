@@ -12,7 +12,7 @@ FROM debian:bookworm-slim
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /tmp/ca-certificates.crt
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get -o Acquire::https::CAInfo=/tmp/ca-certificates.crt -o Acquire::Retries=5 update \
-    && apt-get -o Acquire::https::CAInfo=/tmp/ca-certificates.crt -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates python3 python3-matplotlib fonts-dejavu-core \
+    && apt-get -o Acquire::https::CAInfo=/tmp/ca-certificates.crt -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates tzdata python3 python3-matplotlib fonts-dejavu-core \
     && rm -f /tmp/ca-certificates.crt \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /data --no-create-home knowsphere \

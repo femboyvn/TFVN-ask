@@ -13,6 +13,26 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+fn schedule_definition(edit: bool) -> Value {
+    let mut fields = json!({
+        "kind":{"type":"string","enum":["reminder","prompt"],"description":"reminder sends their words back. prompt generates a text reply at delivery."},
+        "text":{"type":"string","minLength":1,"maxLength":300,"description":"Reminder words or the request to run later."},
+        "time":{"type":"string","minLength":1,"maxLength":10,"description":"Local clock time as HH:MM, 9am, or 10pm."},
+        "repeat":{"type":"string","enum":["once","daily","weekdays","weekly"],"description":"weekdays is Monday to Friday. weekly requires one weekday."},
+        "weekday":{"type":"string","enum":schedule::WEEKDAYS,"description":"Only for weekly schedules."},
+        "date":{"type":"string","minLength":10,"maxLength":10,"description":"YYYY-MM-DD for a one-time message."},
+        "time_zone":{"type":"string","minLength":1,"maxLength":100,"description":"Member-specified IANA name such as Asia/Bangkok. Omit utc_offset when using this."},
+        "utc_offset":{"type":"string","minLength":1,"maxLength":9,"description":"Fixed offset such as +07:00."}
+    });
+    let (name, description, required) = if edit {
+        fields["id"] = json!({"type":"integer","minimum":1});
+        ("schedule_edit", "Edit one of this member's schedules in its original channel by ID on their explicit request. Include only changed fields. Omitted fields are preserved, including the local date for a one-time reminder.",json!(["id"]))
+    } else {
+        ("schedule_create","Save a reminder or scheduled model reply when the member asks. Omit the date to use the next clock time. Omit both zone and offset to use the host offset. Scheduled prompts may use web_search with citations. They cannot run research, attach files or draw charts. Confirm only when accepted.",json!(["kind","text","time","repeat"]))
+    };
+    json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":fields,"required":required,"additionalProperties":false}})
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -151,21 +171,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 "channel_id":{"type":"integer","minimum":1,"description":"Host-supplied channel id"}
             },"required":["name","kind","age_restricted","guild_id","channel_id"],"additionalProperties":false}
         }),
-        json!({
-            "name":"schedule_create",
-            "description":"Save a reminder or a later model reply when the member asks to be messaged at a clock time. kind is reminder to send their words back, or prompt to run a reply then with text lookups. time is 24-hour HH:MM: 9am is 09:00 and 10pm is 22:00. repeat is once or daily. date is YYYY-MM-DD only for once, and only when they name a calendar day. utc_offset is +HH:MM or -HH:MM only when they name an offset; omit it to use the host offset. Confirm only when status is accepted, and include the id, clock time, offset, and whether it repeats. Do not invent a schedule. A prompt can use web_search for current headlines. Do not call research. The later message is text in this channel and does not attach a chart or a file.",
-            "inputSchema":{"type":"object","properties":{
-                "kind":{"type":"string","enum":["reminder","prompt"],"description":"reminder sends the text back. prompt runs a model reply then."},
-                "text":{"type":"string","minLength":1,"maxLength":300,"description":"Reminder words, or the instruction to run later."},
-                "time":{"type":"string","minLength":1,"maxLength":10,"description":"Clock time as HH:MM, 9am, or 10pm."},
-                "repeat":{"type":"string","enum":["once","daily"],"description":"once for a single message, daily for every day."},
-                "date":{"type":"string","minLength":10,"maxLength":10,"description":"YYYY-MM-DD for one message on that day. Omit for the next clock time."},
-                "utc_offset":{"type":"string","minLength":1,"maxLength":9,"description":"Offset such as +07:00. Omit to use the host offset."}
-            },"required":["kind","text","time","repeat"],"additionalProperties":false}
-        }),
+        schedule_definition(false),
+        schedule_definition(true),
         json!({
             "name":"schedule_list",
-            "description":"List this member's reminders and scheduled replies in this server. For entries marked other_channel, share only the ID and timing. Tell the member to ask in the original channel for the text. Never infer hidden details.",
+            "description":"List this member's schedules in this server and up to ten recent delivery attempts in this channel. Sent means delivered, retrying means another attempt is pending, and failed means retries ended for this occurrence. For entries marked other_channel, share only the ID and timing. Tell the member to ask in the original channel for the text. Never infer hidden details.",
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         }),
         json!({
@@ -220,7 +230,7 @@ pub async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Valu
         "plan" => call_plan(arguments),
         "plan_ask" => call_plan_ask(arguments),
         "channel_context" => channel_context(arguments),
-        "schedule_create" | "schedule_list" | "schedule_cancel" => {
+        name if schedule::is_schedule_tool(name) => {
             schedule::parse_tool(name, arguments, 0, schedule::now_unix())?;
             Ok(json!({"status":"validated"}))
         }

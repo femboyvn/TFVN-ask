@@ -243,7 +243,11 @@ async fn call_weather(client: &Client, arguments: &Value) -> Result<Value, Strin
         .and_then(Value::as_str)
         .ok_or("Missing city")?;
     let day = match object.get("day") {
-        Some(Value::String(day)) => Some(day.as_str()),
+        Some(Value::String(day))
+            if matches!(day.as_str(), "today" | "tomorrow") || is_iso_date(day) =>
+        {
+            Some(day.as_str())
+        }
         None => None,
         _ => return Err("Weather day must be today, tomorrow, or YYYY-MM-DD".into()),
     };
@@ -817,14 +821,7 @@ fn target_day_index(dates: &[Value], day: &str) -> Result<usize, String> {
 }
 
 fn is_iso_date(date: &str) -> bool {
-    let bytes = date.as_bytes();
-    bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+    schedule::parse_date(date).is_ok()
 }
 
 fn hourly_value<'a>(hourly: &'a Value, key: &str, index: usize) -> Option<&'a Value> {
@@ -995,10 +992,12 @@ fn parse_quote(payload: &Value, kind: &str, endpoint: &str) -> Result<Value, Str
         "source_url": endpoint
     });
     if kind == "daily" {
-        result["date_utc"] = payload
+        let date = payload
             .get("date")
-            .cloned()
-            .ok_or("Quote service returned no date")?;
+            .and_then(Value::as_str)
+            .filter(|date| is_iso_date(date))
+            .ok_or("Quote service returned no valid date")?;
+        result["date_utc"] = json!(date);
     }
     Ok(result)
 }
@@ -1044,6 +1043,49 @@ mod tests {
             .unwrap()
             .contains("travel time"));
         assert!(parse_weather(&place, &forecast, Some("2026-11-01"), None).is_err());
+    }
+
+    #[test]
+    fn calendar_dates_require_real_days_for_daily_quotes() {
+        let mut payload = json!({"quote":"Hello", "author":"A"});
+        for date in [
+            Value::Null,
+            json!(123),
+            json!(""),
+            json!("2025-02-29"),
+            json!("2026-04-31"),
+            json!("2026-2-02"),
+        ] {
+            payload["date"] = date;
+            assert!(parse_quote(&payload, "daily", "test").is_err());
+            assert!(parse_quote(&payload, "random", "test").is_ok());
+        }
+        payload["date"] = json!("2028-02-29");
+        assert_eq!(
+            parse_quote(&payload, "daily", "test").unwrap()["date_utc"],
+            "2028-02-29"
+        );
+    }
+
+    #[tokio::test]
+    async fn calendar_dates_are_checked_before_weather_lookup() {
+        let client = Client::builder()
+            .no_proxy()
+            .resolve_to_addrs("geocoding-api.open-meteo.com", &[])
+            .build()
+            .unwrap();
+        for day in ["2026-02-30", "2026-00-01", "yesterday", "2026-02-02 "] {
+            let error = call(&client, "weather", &json!({"city":"Paris","day":day}))
+                .await
+                .unwrap_err();
+            assert_eq!(error, "Weather day must be today, tomorrow, or YYYY-MM-DD");
+        }
+        let dates = [json!("2028-02-29")];
+        assert_eq!(target_day_index(&dates, "2028-02-29"), Ok(0));
+        assert_eq!(
+            target_day_index(&dates, "2028-03-01").unwrap_err(),
+            "That day is outside the seven-day forecast"
+        );
     }
 
     #[test]

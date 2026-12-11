@@ -688,7 +688,7 @@ fn parse_repeat(text: &str) -> Result<Repeat, String> {
 fn optional_date(object: &Map<String, Value>) -> Result<Option<Date>, String> {
     match object.get("date") {
         None => Ok(None),
-        Some(Value::String(text)) => Ok(Some(parse_date(text)?)),
+        Some(Value::String(text)) => Ok(Some(parse_date(text.trim())?)),
         Some(_) => Err("Date must be YYYY-MM-DD.".into()),
     }
 }
@@ -792,8 +792,8 @@ fn clock_error() -> String {
     "Time must be HH:MM, such as 09:00 or 22:00.".into()
 }
 
-fn parse_date(text: &str) -> Result<Date, String> {
-    let mut parts = text.trim().split('-');
+pub fn parse_date(text: &str) -> Result<Date, String> {
+    let mut parts = text.split('-');
     let year = date_part(parts.next(), 4)?;
     let month = date_part(parts.next(), 2)?;
     let day = date_part(parts.next(), 2)?;

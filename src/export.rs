@@ -398,7 +398,15 @@ fn parse_csv(body: &str) -> Result<Vec<Vec<String>>, String> {
             );
         }
     }
-    finish_csv(in_quotes, field, row, rows)
+    if in_quotes {
+        return Err("An Excel row has an unfinished quoted cell".into());
+    }
+    // A quoted empty cell still starts a row, even when it leaves no text.
+    if !body.is_empty() && !body.ends_with(['\r', '\n']) {
+        row.push(field);
+        rows.push(row);
+    }
+    finish_csv(rows)
 }
 
 fn take_quoted_csv_char(
@@ -443,19 +451,7 @@ fn take_plain_csv_char(
     }
 }
 
-fn finish_csv(
-    in_quotes: bool,
-    field: String,
-    mut row: Vec<String>,
-    mut rows: Vec<Vec<String>>,
-) -> Result<Vec<Vec<String>>, String> {
-    if in_quotes {
-        return Err("An Excel row has an unfinished quoted cell".into());
-    }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
-    }
+fn finish_csv(rows: Vec<Vec<String>>) -> Result<Vec<Vec<String>>, String> {
     if rows.is_empty() || rows[0].iter().all(|cell| cell.trim().is_empty()) {
         return Err("An Excel export needs a header row".into());
     }
@@ -597,6 +593,18 @@ mod tests {
         }));
         assert_eq!(markdown, body);
         assert_eq!(markdown.chars().count(), body.chars().count());
+    }
+
+    #[test]
+    fn csv_preserves_final_quoted_empty_row_with_or_without_a_line_ending() {
+        for trailing in ["", "\n", "\r\n"] {
+            let input = format!("Item\nTea\n\"\"{trailing}");
+            assert_eq!(parse_csv(&input).unwrap(), [["Item"], ["Tea"], [""]]);
+            assert_eq!(
+                parse_csv(&format!("Item\nTea{trailing}")).unwrap(),
+                [["Item"], ["Tea"]]
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Research notes from two web searches on the chat endpoint.
 
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 const MAX_QUESTION_CHARS: usize = 300;
 const MAX_CITED: usize = 8;
@@ -38,6 +40,8 @@ pub fn merge(question: &str, outcomes: [Result<Value, String>; 2]) -> Result<Val
     let mut result = json!({
         "question": question,
         "source": "OpenAI web search",
+        "coverage": coverage(&findings),
+        "possible_conflicts": possible_conflicts(&findings),
         "findings": findings
     });
     if errors.is_empty() {
@@ -45,6 +49,112 @@ pub fn merge(question: &str, outcomes: [Result<Value, String>; 2]) -> Result<Val
     }
     result["errors"] = json!(errors);
     Ok(result)
+}
+
+fn coverage(findings: &[Value]) -> Value {
+    let mut hosts = HashSet::new();
+    let mut cited_queries = 0;
+    for finding in findings {
+        let mut cited = false;
+        for item in finding["results"].as_array().into_iter().flatten() {
+            if item["cited"] != true {
+                continue;
+            }
+            cited = true;
+            if let Some(host) = item["source_url"]
+                .as_str()
+                .and_then(|url| reqwest::Url::parse(url).ok())
+                .and_then(|url| url.host_str().map(str::to_owned))
+            {
+                hosts.insert(host.strip_prefix("www.").unwrap_or(&host).to_owned());
+            }
+        }
+        cited_queries += usize::from(cited);
+    }
+    json!({"successful_queries": findings.len(),"cited_queries":cited_queries,"cited_hosts":hosts.len()})
+}
+
+fn normalized(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+// Compare only like-for-like sentences with a single figure. Different numbers
+// are a reason to check scope and dates, never a verdict on which source is right.
+fn numeric_claims(summary: &str) -> Vec<(String, String, &str)> {
+    static BREAK: OnceLock<Regex> = OnceLock::new();
+    static FIGURE: OnceLock<Regex> = OnceLock::new();
+    let boundary = BREAK.get_or_init(|| Regex::new(r"[.!?]\s+|[\n。！？]").unwrap());
+    let figure = FIGURE.get_or_init(|| Regex::new(r"-?[0-9]+(?:[.,][0-9]+)*").unwrap());
+    boundary
+        .split(summary)
+        .filter_map(|line| {
+            let line = line.trim().trim_end_matches(['.', '!', '?']);
+            if line.contains("://")
+                || line.chars().count() > 200
+                || !line.chars().any(char::is_alphabetic)
+            {
+                return None;
+            }
+            let mut numbers = figure.find_iter(line);
+            let number = numbers.next()?;
+            if numbers.next().is_some() {
+                return None;
+            }
+            let pattern = normalized(&figure.replace(line, "#"));
+            let raw = number.as_str();
+            let value = if raw.contains('.') && !raw.contains(',') {
+                raw.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                raw
+            }
+            .to_owned();
+            Some((pattern, value, line))
+        })
+        .collect()
+}
+
+fn possible_conflicts(findings: &[Value]) -> Vec<Value> {
+    let [first, second] = findings else {
+        return vec![];
+    };
+    let left = numeric_claims(first["summary"].as_str().unwrap_or_default());
+    let right = numeric_claims(second["summary"].as_str().unwrap_or_default());
+    left.iter()
+        .filter_map(|(pattern, number, sentence)| {
+            // Repeated wording can refer to separate groups in different orders.
+            if left.iter().filter(|(key, _, _)| key == pattern).count() != 1 {
+                return None;
+            }
+            let mut candidates = right.iter().filter(|(key, _, _)| key == pattern);
+            let (_, other_number, other) = candidates.next()?;
+            (candidates.next().is_none() && number != other_number)
+                .then(|| json!({"first":sentence, "second":other}))
+        })
+        .take(3)
+        .collect()
+}
+
+pub fn quality_note(result: &Value) -> Option<&'static str> {
+    let coverage = &result["coverage"];
+    if coverage["successful_queries"] == 1 {
+        Some("Only one of two searches returned usable sources. Cross-checking was limited.")
+    } else if result["possible_conflicts"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        Some("The search summaries give different figures. Check their dates and definitions before comparing them.")
+    } else if coverage["cited_queries"] == 0 {
+        Some("The searches listed pages they consulted without citing specific claims.")
+    } else if coverage["cited_queries"] == 1 {
+        Some("Only one search provided direct citations.")
+    } else if coverage["cited_hosts"] == 1 {
+        Some("Both searches cite the same website.")
+    } else {
+        None
+    }
 }
 
 pub fn cited_sources(result: &Value) -> Vec<(String, String)> {
@@ -90,7 +200,7 @@ fn two_queries(arguments: &Value) -> Result<[String; 2], String> {
     }
     let first = one_query(&queries[0])?;
     let second = one_query(&queries[1])?;
-    if first == second {
+    if normalized(&first) == normalized(&second) {
         return Err("Provide two different search queries.".into());
     }
     Ok([first, second])
@@ -114,7 +224,11 @@ fn split_outcomes(outcomes: [Result<Value, String>; 2]) -> (Vec<Value>, Vec<Stri
 }
 
 fn finding_from_search(value: &Value) -> Result<Value, String> {
-    let results = https_results(value.get("results"));
+    let mut results = https_results(value.get("results"));
+    // Prefer actual evidence over incidental pages visited during the same search.
+    if results.iter().any(|item| item["cited"] == true) {
+        results.retain(|item| item["cited"] == true);
+    }
     if results.is_empty() {
         return Err("Web search returned no sources.".into());
     }
@@ -151,6 +265,71 @@ mod tests {
                 .map(|url| json!({"title": *url, "source_url": *url}))
                 .collect::<Vec<_>>()
         })
+    }
+
+    #[test]
+    fn equivalent_search_queries_do_not_count_as_two_checks() {
+        let request =
+            json!({"question":"What changed?", "queries":["Transit   News","  transit news "]});
+        assert!(parse(&request).is_err());
+    }
+
+    #[test]
+    fn research_flags_comparable_disagreements_and_keeps_relevant_citations() {
+        let mut first = searched(
+            "ridership",
+            &["https://one.test/report", "https://one.test/unrelated"],
+        );
+        first["summary"] = json!("Annual ridership rose by 12.5%. The report covers 2026.");
+        first["results"][0]["cited"] = json!(true);
+        let mut second = searched("ridership audit", &["https://two.test/data"]);
+        second["summary"] = json!("Annual ridership rose by 14%. The budget grew by 8%.");
+        second["results"][0]["cited"] = json!(true);
+        let merged = merge("Ridership growth?", [Ok(first), Ok(second)]).unwrap();
+        assert_eq!(merged["coverage"]["cited_hosts"], 2);
+        assert_eq!(merged["coverage"]["cited_queries"], 2);
+        let conflicts = merged["possible_conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0]["first"].as_str().unwrap().contains("12.5%"));
+        assert!(conflicts[0]["second"].as_str().unwrap().contains("14%"));
+        let sources = cited_sources(&merged);
+        assert_eq!(sources.len(), 2);
+        assert!(!merged.to_string().contains("unrelated"));
+    }
+
+    #[test]
+    fn research_reordered_figures_and_decimal_formatting_are_not_a_disagreement() {
+        let mut first = searched("first", &["https://example.org/a"]);
+        first["summary"] = json!("Capacity is 30. Capacity is 40.");
+        let mut second = searched("second", &["https://example.org/b"]);
+        second["summary"] = json!("Capacity is 40.0. Capacity is 30.");
+        let merged = merge("Capacity?", [Ok(first), Ok(second)]).unwrap();
+        assert_eq!(merged["possible_conflicts"], json!([]));
+        assert!(quality_note(&merged).unwrap().contains("consulted"));
+    }
+
+    #[test]
+    fn research_distinguishes_shared_hosts_from_independent_evidence() {
+        let mut a = searched("transit", &["https://www.example.org/one"]);
+        let mut b = searched("growth", &["https://example.org/two"]);
+        a["results"][0]["cited"] = json!(true);
+        b["results"][0]["cited"] = json!(true);
+        a["summary"] = json!("Passengers increased by 12%.");
+        b["summary"] = json!("Fares increased by 18%.");
+        let merged = merge("Changes?", [Ok(a), Ok(b)]).unwrap();
+        assert_eq!(merged["possible_conflicts"], json!([]));
+        assert_eq!(merged["coverage"]["cited_hosts"], 1);
+        let limited = merge(
+            "Changes?",
+            [
+                Ok(searched("traffic", &["https://example.org/stats"])),
+                Err("Timed out.".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(limited["coverage"]["successful_queries"], 1);
+        assert_eq!(limited["coverage"]["cited_queries"], 0);
+        assert_eq!(limited["coverage"]["cited_hosts"], 0);
     }
 
     #[test]

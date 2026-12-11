@@ -41,6 +41,7 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/plan.rs` | Numbered choices for a `/plan` question, and the Markdown file: intention, focus, then steps |
 | `src/knowledge.rs` | Free Dictionary API and English Wikipedia search |
 | `src/research.rs` | Parse and merge a two-query research request. The parent runs each query through `web_search`. |
+| `src/tool_metrics.rs` | Track per-tool outcomes and elapsed time in the parent process |
 
 ## Message dispatch
 
@@ -180,6 +181,16 @@ The parent stages schedule changes until the chat attempt succeeds. It stores sc
 Named zones such as `America/New_York` use Jiff and the host's zoneinfo database. The Docker image installs `tzdata`. Windows builds bundle the time-zone database. Recurring schedules follow the local clock. A skipped time moves forward by the size of the gap for that occurrence. A repeated time runs once at the first occurrence.
 
 Skill HTTP calls time out after 10 seconds. Web search uses 25 seconds on the current chat endpoint. Research runs two of those searches at the same time and still counts as that reply's one web search. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The MCP client waits 30 seconds for one response line.
+
+### Research evidence
+
+Research compares the two queries after normalizing case and whitespace. When a search has direct citations, its findings keep those links and drop pages that were only consulted. The model sees the number of successful searches, searches with citations, and distinct cited hosts. The host flags different figures in otherwise matching single-number sentences. The model checks dates, scope, and meaning before discussing disagreements. Neither a host count nor a missing conflict flag establishes that a claim is correct.
+
+### Tool monitoring
+
+Filter stderr for JSON records with `event` equal to `chat_tool`. Each record contains the catalog tool name, outcome, elapsed time and running mean in microseconds, call counts, and success rate. The rate is the fraction of calls that fully succeeded. Research with only one usable search counts as partial. A rejected call counts as an error. Unrecognized tool names share the `unknown` counter. The records omit arguments, results, error messages, and member IDs.
+
+Counters reset on process restart. Timing covers dispatch and tool execution, including any wait for MCP. For `quiz_action`, it measures local parsing and validation after the model responds. These measurements exclude model generation of the chat reply and Discord delivery. Use schedule history to check whether a scheduled message arrived.
 
 ## Forum mode
 

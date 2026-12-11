@@ -5,6 +5,7 @@ use crate::export;
 use crate::knowledge;
 use crate::plan;
 use crate::plot;
+use crate::quiz;
 use crate::schedule;
 use rand::{rngs::OsRng, Rng};
 use reqwest::Client;
@@ -195,11 +196,13 @@ pub fn tool_definitions() -> Vec<Value> {
                 "prompt":{"type":"string","minLength":1,"maxLength":crate::image_generation::MAX_PROMPT_CHARS}
             },"required":["prompt"],"additionalProperties":false}
         }),
+        quiz::tool_definition(quiz::ToolPhase::Setup),
     ]
 }
 
 pub async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Value, String> {
     match name {
+        quiz::TOOL => Err("Quiz actions require the current Discord turn.".into()),
         "weather" => call_weather(client, arguments).await,
         "quote" => call_quote(client, arguments).await,
         "current_time" => call_current_time(arguments),

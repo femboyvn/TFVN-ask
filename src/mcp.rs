@@ -1,7 +1,7 @@
 //! Local stdio MCP server and client for all durable bot state.
 
-use crate::skills;
 use crate::storage::{parse_memory_changes, ConversationStore, MemoryStore};
+use crate::{quiz, skills};
 use serde_json::{json, Map, Value};
 use std::io;
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ const MEMORY_TOOLS: &[&str] = &[
     "memory_context",
     "conversation_append",
     "conversation_reset",
+    "quiz_context",
+    "quiz_commit",
     "memory_update",
     "memory_status",
     "memory_forget",
@@ -72,6 +74,14 @@ pub fn tools_list() -> Vec<Value> {
             "required":["prompt","response"]
         }), true),
         tool("conversation_reset", "Clear this member's conversation in this channel.", json!({}), true),
+        tool("quiz_context", "Read quiz state or the accepted reply for a Discord message.", json!({
+            "properties":{"message_id":{"type":"integer","minimum":1}},
+            "required":["message_id"]
+        }), true),
+        tool("quiz_commit", "Record an accepted quiz turn.", json!({
+            "properties":{"message_id":{"type":"integer","minimum":1},"revision":{"type":["integer","null"]},"change":{"type":"object"},"label":{"type":"string"}},
+            "required":["message_id","revision","change","label"]
+        }), true),
         tool("memory_update", "Save or remove a preference only when this member explicitly asks to remember, change, or remove it in their latest message. Only nickname, pronouns, interest, and reply style are allowed. Never save sensitive information.", json!({
             "properties":{"changes":{"type":"array","maxItems":6,"items":{"type":"object","properties":{
                 "field":{"type":"string","enum":["nickname","pronouns","interest","reply_style"]},
@@ -116,7 +126,11 @@ impl MemoryServer {
         let member_key = format!("{guild}:{user}");
         let conversation_key = if matches!(
             name,
-            "memory_context" | "conversation_append" | "conversation_reset"
+            "memory_context"
+                | "conversation_append"
+                | "conversation_reset"
+                | "quiz_context"
+                | "quiz_commit"
         ) {
             let channel = arguments
                 .get("channel_id")
@@ -159,6 +173,37 @@ impl MemoryServer {
                     .map_err(|e| e.to_string())?;
                 Ok(json!({"cleared":true}))
             }
+            "quiz_context" | "quiz_commit" => {
+                let key = conversation_key.as_deref().ok_or("Missing quiz scope")?;
+                let enabled = self.memories.is_enabled(&member_key);
+                let message_id = arguments
+                    .get("message_id")
+                    .and_then(Value::as_u64)
+                    .filter(|id| *id > 0)
+                    .ok_or("Missing message_id")?;
+                if name == "quiz_context" {
+                    return Ok(json!(self
+                        .conversations
+                        .quiz_context(key, message_id, enabled)));
+                }
+                let expected = serde_json::from_value(arguments["revision"].clone())
+                    .map_err(|_| "Invalid quiz revision")?;
+                let change: quiz::Change = serde_json::from_value(arguments["change"].clone())
+                    .map_err(|_| "Invalid quiz turn")?;
+                let label = arguments
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing model label")?;
+                let reply = self.conversations.commit_quiz(
+                    key,
+                    expected,
+                    message_id,
+                    change,
+                    label.to_owned(),
+                    enabled,
+                )?;
+                Ok(json!(reply))
+            }
             "memory_update" => {
                 if !self.memories.is_enabled(&member_key) {
                     return Ok(json!({"saved":false,"reason":"memory is off"}));
@@ -176,20 +221,20 @@ impl MemoryServer {
                 json!({"enabled":self.memories.is_enabled(&member_key),"preferences":self.memories.preferences(&member_key)}),
             ),
             "memory_forget" => {
-                self.memories
-                    .forget(&member_key)
-                    .map_err(|e| e.to_string())?;
                 self.conversations
                     .reset_member(&member_key)
+                    .map_err(|e| e.to_string())?;
+                self.memories
+                    .forget(&member_key)
                     .map_err(|e| e.to_string())?;
                 Ok(json!({"forgotten":true,"enabled":self.memories.is_enabled(&member_key)}))
             }
             "memory_off" => {
-                self.memories
-                    .set_enabled(&member_key, false)
-                    .map_err(|e| e.to_string())?;
                 self.conversations
                     .reset_member(&member_key)
+                    .map_err(|e| e.to_string())?;
+                self.memories
+                    .set_enabled(&member_key, false)
                     .map_err(|e| e.to_string())?;
                 Ok(json!({"enabled":false,"erased":true}))
             }
@@ -630,6 +675,7 @@ mod tests {
                 "generate_image",
                 "retouch_image",
                 "retouch_with_reference",
+                quiz::TOOL,
                 "future_lookup"
             ]
         );
@@ -827,7 +873,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 28);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 31);
         let channel_context = tools["result"]["tools"]
             .as_array()
             .unwrap()
@@ -1010,6 +1056,68 @@ mod tests {
 
         let _ = std::fs::remove_file(conversation_path);
         let _ = std::fs::remove_file(memory_path);
+    }
+
+    #[test]
+    fn quiz_turns_replay_and_follow_member_erasure_and_opt_out() {
+        let (conversations, memories) = temp_pair("quiz");
+        let mut server = MemoryServer::new(conversations.clone(), memories.clone());
+        let commit =
+            |server: &mut MemoryServer, user, channel, message, revision, text: &str| {
+                server.call("quiz_commit", &json!({
+                "guild_id":1,"user_id":user,"channel_id":channel,"message_id":message,
+                "revision":revision,"change":{"active":null,"text":text},"label":"test/model"
+            }))
+            };
+        let context = |server: &mut MemoryServer, user, channel, message| {
+            server
+                .call(
+                    "quiz_context",
+                    &json!({
+                        "guild_id":1,"user_id":user,"channel_id":channel,"message_id":message
+                    }),
+                )
+                .unwrap()
+        };
+        commit(&mut server, 2, 3, 10, None::<u64>, "First learner").unwrap();
+        commit(&mut server, 4, 3, 11, None, "Second learner").unwrap();
+        commit(&mut server, 2, 5, 12, None, "Another channel").unwrap();
+        let mut server = MemoryServer::new(conversations.clone(), memories.clone());
+        assert_eq!(
+            context(&mut server, 2, 3, 10)["reply"]["text"],
+            "First learner"
+        );
+        assert_eq!(
+            commit(&mut server, 2, 3, 10, None, "Regenerated").unwrap()["text"],
+            "First learner"
+        );
+        assert!(commit(&mut server, 2, 3, 13, None, "Stale").is_err());
+        server
+            .call(
+                "conversation_reset",
+                &json!({"guild_id":1,"user_id":2,"channel_id":5}),
+            )
+            .unwrap();
+        assert!(context(&mut server, 2, 5, 12)["reply"].is_null());
+        server
+            .call("memory_off", &json!({"guild_id":1,"user_id":2}))
+            .unwrap();
+        assert!(context(&mut server, 2, 3, 10)["reply"].is_null());
+        assert_eq!(
+            context(&mut server, 4, 3, 11)["reply"]["text"],
+            "Second learner"
+        );
+        commit(&mut server, 2, 3, 14, None, "Temporary").unwrap();
+        assert_eq!(context(&mut server, 2, 3, 14)["reply"]["text"], "Temporary");
+        let mut server = MemoryServer::new(conversations.clone(), memories.clone());
+        assert!(context(&mut server, 2, 3, 14)["reply"].is_null());
+        commit(&mut server, 2, 3, 15, None, "Also temporary").unwrap();
+        server
+            .call("memory_forget", &json!({"guild_id":1,"user_id":2}))
+            .unwrap();
+        assert!(context(&mut server, 2, 3, 15)["reply"].is_null());
+        let _ = std::fs::remove_file(conversations);
+        let _ = std::fs::remove_file(memories);
     }
 
     fn temp_pair(label: &str) -> (PathBuf, PathBuf) {

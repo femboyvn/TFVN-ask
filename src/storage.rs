@@ -1,3 +1,4 @@
+use crate::quiz;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,53 +55,225 @@ fn save_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum ConversationRow {
+    History(Vec<ChatMessage>),
+    WithQuiz {
+        history: Vec<ChatMessage>,
+        quiz: quiz::Journal,
+    },
+}
+
+impl ConversationRow {
+    fn history(&self) -> &Vec<ChatMessage> {
+        match self {
+            Self::History(history) | Self::WithQuiz { history, .. } => history,
+        }
+    }
+
+    fn history_mut(&mut self) -> &mut Vec<ChatMessage> {
+        match self {
+            Self::History(history) | Self::WithQuiz { history, .. } => history,
+        }
+    }
+
+    fn quiz(&self) -> Option<&quiz::Journal> {
+        match self {
+            Self::WithQuiz { quiz, .. } => Some(quiz),
+            Self::History(_) => None,
+        }
+    }
+}
+
 pub struct ConversationStore {
     path: PathBuf,
-    histories: BTreeMap<String, Vec<ChatMessage>>,
+    rows: BTreeMap<String, ConversationRow>,
+    temporary_quizzes: BTreeMap<String, quiz::Journal>,
 }
 
 impl ConversationStore {
     pub fn load(path: PathBuf) -> Self {
-        let mut histories = BTreeMap::new();
+        let mut rows = BTreeMap::new();
         if let Some(Value::Object(data)) = read_json(&path) {
             for (key, value) in data {
                 if let Some(messages) = conversation_messages(&value) {
-                    histories.insert(key, messages);
+                    rows.insert(key, ConversationRow::History(messages));
+                } else if value.is_object() {
+                    let history = value.get("history").and_then(conversation_messages);
+                    let quiz = value.get("quiz").and_then(|value| {
+                        serde_json::from_value::<quiz::Journal>(value.clone()).ok()
+                    });
+                    match (history, quiz) {
+                        (history, Some(mut quiz)) => {
+                            quiz.restore_quiz_launcher();
+                            rows.insert(
+                                key,
+                                ConversationRow::WithQuiz {
+                                    history: history.unwrap_or_default(),
+                                    quiz,
+                                },
+                            );
+                        }
+                        (Some(history), None) => {
+                            rows.insert(key, ConversationRow::History(history));
+                        }
+                        (None, None) => {}
+                    }
                 }
             }
         }
-        Self { path, histories }
+        Self {
+            path,
+            rows,
+            temporary_quizzes: BTreeMap::new(),
+        }
     }
 
     pub fn get(&self, key: &str) -> Vec<ChatMessage> {
-        self.histories.get(key).cloned().unwrap_or_default()
+        self.rows
+            .get(key)
+            .map(|row| row.history().clone())
+            .unwrap_or_default()
     }
 
     pub fn append_turn(&mut self, key: &str, prompt: &str, response: &str) -> io::Result<()> {
-        let messages = self.histories.entry(key.to_owned()).or_default();
+        let messages = self
+            .rows
+            .entry(key.to_owned())
+            .or_insert_with(|| ConversationRow::History(Vec::new()))
+            .history_mut();
         messages.push(ChatMessage::new("user", prompt));
         messages.push(ChatMessage::new("assistant", response));
         if messages.len() > MAX_HISTORY_MESSAGES {
             messages.drain(..messages.len() - MAX_HISTORY_MESSAGES);
         }
-        save_json(&self.path, &self.histories)
+        save_json(&self.path, &self.rows)
     }
 
     pub fn reset(&mut self, key: &str) -> io::Result<()> {
-        self.histories.remove(key);
-        save_json(&self.path, &self.histories)
+        self.reset_matching(|candidate| candidate == key)
     }
 
     pub fn reset_member(&mut self, member_key: &str) -> io::Result<()> {
         let Some((guild, user)) = member_key.split_once(':') else {
             return Ok(());
         };
-        self.histories.retain(|key, _| {
+        self.reset_matching(|key| {
             let mut parts = key.split(':');
-            !matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+            matches!((parts.next(), parts.next(), parts.next(), parts.next()),
                 (Some(g), Some(_), Some(u), None) if g == guild && u == user)
-        });
-        save_json(&self.path, &self.histories)
+        })
+    }
+
+    fn reset_matching(&mut self, matches: impl Fn(&str) -> bool) -> io::Result<()> {
+        let keys = self
+            .rows
+            .keys()
+            .filter(|key| matches(key))
+            .cloned()
+            .collect::<Vec<_>>();
+        let removed = keys
+            .into_iter()
+            .filter_map(|key| self.rows.remove(&key).map(|row| (key, row)))
+            .collect::<Vec<_>>();
+        if !removed.is_empty() {
+            if let Err(error) = save_json(&self.path, &self.rows) {
+                self.rows.extend(removed);
+                return Err(error);
+            }
+        }
+        self.temporary_quizzes.retain(|key, _| !matches(key));
+        Ok(())
+    }
+
+    pub fn quiz_context(&self, key: &str, message_id: u64, enabled: bool) -> quiz::Context {
+        let temporary = self.temporary_quizzes.get(key);
+        let durable = self.durable_quiz(key, enabled);
+        let current = temporary
+            .filter(|journal| journal.active.is_some())
+            .or(durable)
+            .or(temporary);
+        let reply = temporary
+            .and_then(|journal| journal.replies.get(&message_id))
+            .or_else(|| durable.and_then(|journal| journal.replies.get(&message_id)))
+            .cloned();
+        let grade = reply
+            .as_ref()
+            .and_then(|reply| reply.quiz_id)
+            .and_then(|id| {
+                temporary
+                    .into_iter()
+                    .chain(durable)
+                    .flat_map(|journal| journal.replies.values())
+                    .find(|reply| reply.graded_quiz_id == Some(id))
+                    .cloned()
+            });
+        quiz::Context {
+            revision: current.and_then(|journal| journal.revision),
+            active: current.and_then(|journal| journal.active.clone()),
+            reply,
+            grade,
+        }
+    }
+
+    fn durable_quiz(&self, key: &str, enabled: bool) -> Option<&quiz::Journal> {
+        enabled
+            .then(|| self.rows.get(key).and_then(ConversationRow::quiz))
+            .flatten()
+    }
+
+    pub fn commit_quiz(
+        &mut self,
+        key: &str,
+        expected: Option<u64>,
+        message_id: u64,
+        change: quiz::Change,
+        label: String,
+        enabled: bool,
+    ) -> Result<quiz::Reply, String> {
+        let context = self.quiz_context(key, message_id, enabled);
+        if let Some(reply) = context.reply {
+            return Ok(reply);
+        }
+        if expected != context.revision {
+            return Err("The quiz changed before this turn was saved.".into());
+        }
+        let reply = quiz::Reply {
+            text: change.text,
+            label,
+            choices: change.choices,
+            quiz_id: change.quiz_id,
+            graded_quiz_id: change.graded_quiz_id,
+        };
+        // An attempt started while memory was off stays temporary if memory is later enabled.
+        if !enabled
+            || self
+                .temporary_quizzes
+                .get(key)
+                .is_some_and(|journal| journal.active.is_some())
+        {
+            let journal = self.temporary_quizzes.entry(key.to_owned()).or_default();
+            journal.revision = Some(message_id);
+            journal.active = change.active;
+            journal.replies.insert(message_id, reply.clone());
+            return Ok(reply);
+        }
+        let mut journal = self.durable_quiz(key, enabled).cloned().unwrap_or_default();
+        journal.revision = Some(message_id);
+        journal.active = change.active;
+        journal.replies.insert(message_id, reply.clone());
+        let row = ConversationRow::WithQuiz {
+            history: self.get(key),
+            quiz: journal,
+        };
+        let previous = self.rows.insert(key.to_owned(), row);
+        if let Err(error) = save_json(&self.path, &self.rows) {
+            self.rows.remove(key);
+            self.rows.extend(previous.map(|row| (key.to_owned(), row)));
+            return Err(format!("Could not save quiz: {error}"));
+        }
+        Ok(reply)
     }
 }
 

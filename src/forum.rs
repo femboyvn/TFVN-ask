@@ -373,6 +373,7 @@ fn is_operational_reply(content: &str) -> bool {
     content.starts_with("Please wait ")
         || content.starts_with("I couldn't reply just now:")
         || content.starts_with("Rewriting that answer with ")
+        || content.starts_with("The next quiz turn will use ")
         || content == "The command failed. Please try again later."
         || content == "Which model should I use?"
 }

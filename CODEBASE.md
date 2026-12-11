@@ -35,6 +35,8 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/plot.rs` | Line, bar, and scatter sampling. `src/plot.py` draws the PNG with matplotlib |
 | `src/formula.rs` | Numbered formula images in a reply. The caption under each formula is red. `src/formula.py` draws each PNG with matplotlib |
 | `src/export.rs` | Markdown bundle for an Excel sheet, note, text, or source the member asked to download |
+| `src/quiz.rs` | Quiz actions, intake and answer state, and grading |
+| `src/quiz_ui.rs` | Private Discord quiz pages, answer menus, and forms |
 | `src/plan.rs` | Numbered choices for a `/plan` question, and the Markdown file: intention, focus, then steps |
 | `src/knowledge.rs` | Free Dictionary API and English Wikipedia search |
 | `src/research.rs` | Parse and merge a two-query research request. The parent runs each query through `web_search`. |
@@ -94,6 +96,8 @@ The same member can press Change model. The bot then sends "Which model should I
 
 On success, and when the router did not set `skip_history`, the bot calls `conversation_append` with the full prompt and the full response. Forum answers do not append. They pass a `history_override` built from the thread, so the JSON conversation file is not the forum transcript. Forum turns still run the memory router, so an explicit preference request in a forum post can update memory. Visible thread text is still sent as context while memory is off, because that text is already in the channel.
 
+Review requests can use `quiz_action` in addressed guild chat and eligible forum threads. The opening format question appears inside a Discord dropdown with choices for a quiz, a review sheet, or help with existing questions. A quiz keeps its own intake and submissions for one member in one channel. The quiz launcher opens a private Discord page with answer menus and forms. Quiz interactions save through the same journal as numbered replies. The host sends the exact issued questions and private rubric to the grading model only when all answers are in or the learner requests a partial grade. It records a rendered quiz reply before sending it to Discord. The retry reaction replays that reply, and Change model applies to the next turn.
+
 Reports do not use tools or memory. They send the model JSON lines of `{author, content, source_url}` from non-bot messages, capped at 16,000 characters, each content clipped to 600 characters. Mentions in those lines are replaced with display names before a second mention strip. The report reply uses the chat's stored `provider/model`, or the Change model pick for that report, otherwise the default pair, as a single attempt. It does not write the lock file. The reply ends with `provider/model`.
 
 ## Memory router
@@ -116,7 +120,9 @@ Internal tools:
 | --- | --- |
 | `memory_context` | Preferences and channel history, or empties when memory is off. |
 | `conversation_append` | Push a user/assistant pair. Refuses while memory is off. |
-| `conversation_reset` | Drop one channel history. Used by the `new` command. |
+| `conversation_reset` | Drop one channel's history and quiz state. Used by the `new` command. |
+| `quiz_context` | Read the member's current attempt and look up a reply by Discord message ID. |
+| `quiz_commit` | Record an accepted turn and its rendered reply. |
 
 `reset_member` drops keys of the form `{guild}:{channel}:{user}` for that guild and user only.
 
@@ -124,7 +130,7 @@ Internal tools:
 
 Both files are pretty-printed JSON objects with a trailing newline. A missing file loads as empty. A file that is not a JSON object is logged and treated as empty. The next successful mutation rewrites it. Individual bad rows are skipped.
 
-`CONVERSATION_STORE_PATH` defaults to `.knownsphere_conversations.json`. Keys are `{guild}:{channel}:{user}`. Values are alternating `user` and `assistant` messages with non-empty content. Odd lengths and role mismatches drop the whole key. On load, only the newest 10 messages are kept.
+`CONVERSATION_STORE_PATH` defaults to `.knownsphere_conversations.json`. Keys are `{guild}:{channel}:{user}`. History is an array of alternating `user` and `assistant` messages with non-empty content. Odd lengths and role mismatches drop the history. On load, only the newest 10 messages are kept. Rows that contain quiz state use an object with `history` and `quiz`. The quiz journal keeps the active attempt and rendered replies indexed by Discord message ID. Attempts started while memory is off stay in the child process's RAM, even if the member re-enables memory during the attempt.
 
 `MEMORY_STORE_PATH` defaults to `.knownsphere_memories.json`. Keys are `{guild}:{user}` of decimal snowflakes. Each value is `{enabled, preferences}`. Missing `preferences` is allowed so an older `{enabled:false}` file still opts the member out. Absence of a row means memory is on.
 

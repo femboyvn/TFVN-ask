@@ -37,6 +37,7 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/export.rs` | Markdown bundle for an Excel sheet, note, text, or source the member asked to download |
 | `src/quiz.rs` | Quiz actions, intake and answer state, and grading |
 | `src/quiz_ui.rs` | Private Discord quiz pages, answer menus, and forms |
+| `src/schedule.rs` | Reminder and scheduled reply timing, storage, and tools available during delivery |
 | `src/plan.rs` | Numbered choices for a `/plan` question, and the Markdown file: intention, focus, then steps |
 | `src/knowledge.rs` | Free Dictionary API and English Wikipedia search |
 | `src/research.rs` | Parse and merge a two-query research request. The parent runs each query through `web_search`. |
@@ -96,7 +97,9 @@ The same member can press Change model. The bot then sends "Which model should I
 
 On success, and when the router did not set `skip_history`, the bot calls `conversation_append` with the full prompt and the full response. Forum answers do not append. They pass a `history_override` built from the thread, so the JSON conversation file is not the forum transcript. Forum turns still run the memory router, so an explicit preference request in a forum post can update memory. Visible thread text is still sent as context while memory is off, because that text is already in the channel.
 
-Review requests can use `quiz_action` in addressed guild chat and eligible forum threads. The opening format question appears inside a Discord dropdown with choices for a quiz, a review sheet, or help with existing questions. A quiz keeps its own intake and submissions for one member in one channel. The quiz launcher opens a private Discord page with answer menus and forms. Quiz interactions save through the same journal as numbered replies. The host sends the exact issued questions and private rubric to the grading model only when all answers are in or the learner requests a partial grade. It records a rendered quiz reply before sending it to Discord. The retry reaction replays that reply, and Change model applies to the next turn.
+Review requests can use `quiz_action` in addressed guild chat and eligible forum threads. The opening format question appears inside a Discord dropdown with choices for a quiz, a review sheet, or help with existing questions. A quiz keeps its own intake and submissions for one member in one channel. The quiz launcher opens a private Discord page with answer menus and forms. Quiz interactions save through the same journal as numbered replies.
+
+For typed replies, the model checks the latest message and matching question prompts before the bot saves any numbered answers. Unrelated messages return to chat. Hint requests preserve earlier answers. The host sends the exact issued questions and private rubric to the grading model only when all answers are in or the learner requests a partial grade. It records a rendered quiz reply before sending it to Discord. The retry reaction replays that reply, and Change model applies to the next turn.
 
 Reports do not use tools or memory. They send the model JSON lines of `{author, content, source_url}` from non-bot messages, capped at 16,000 characters, each content clipped to 600 characters. Mentions in those lines are replaced with display names before a second mention strip. The report reply uses the chat's stored `provider/model`, or the Change model pick for that report, otherwise the default pair, as a single attempt. It does not write the lock file. The reply ends with `provider/model`.
 
@@ -165,6 +168,11 @@ Preference limits:
 | `plan` | Local Markdown plan | One `.md` attachment on the turn after the member answers the opening `/plan` question. Requires `filename`, the member's stated `intention`, `roast` (one short focus line in their words, at most 300 characters), and `steps`. The file is a plan heading, that intention, that focus, then the steps. The same 8 MiB cap as `export_file`. |
 | `plan_ask` | Local question | Used for a `/plan` question. `question` is 1–300 characters. `options` is 1–8 choices written for this question, each 1–75 characters, with no custom entry. The bot numbers them as `1: option` and adds custom input last. `input` is `choices`, `date`, `number`, `time`, `text`, `paragraph`, `url`, `duration`, or `form`. A single free answer keeps those choices and the last button opens that form. `form` takes `fields`, 1–5 objects with a label and one of `date`, `number`, `time`, `text`, `paragraph`, `url`, or `duration`. A repeated question is rejected. After three questions, the tool is removed and the file is written. |
 | `channel_context` | Discord channel object, resolved by the parent | Name, kind, topic, and `age_restricted`. The parent injects the arguments. Threads use the parent channel's age-restricted flag. The model schema has no fields. |
+| `schedule_create` | Parent schedule store | Up to eight one-time or daily reminders and model replies per member per server. Uses the requested UTC offset or `SCHEDULE_UTC_OFFSET` (default `+00:00`). |
+| `schedule_list` | Parent schedule store | Shows this member's schedules in the server. Entries from other channels carry `other_channel: true` and only the ID and timing. |
+| `schedule_cancel` | Parent schedule store | Cancels a schedule by ID for this member in this server, including from a different channel. |
+
+Scheduled prompts can use weather, quotes, time, arithmetic, dice, definitions, encyclopedia searches, channel context, and one `web_search` with citations. The parent checks this list both when offering tools to the model and when handling a tool call.
 
 Skill HTTP calls time out after 10 seconds. Web search uses 25 seconds on the current chat endpoint. Research runs two of those searches at the same time and still counts as that reply's one web search. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The MCP client waits 30 seconds for one response line.
 

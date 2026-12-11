@@ -153,7 +153,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name":"schedule_create",
-            "description":"Save a reminder or a later model reply when the member asks to be messaged at a clock time. kind is reminder to send their words back, or prompt to run a reply then with the usual tools. time is 24-hour HH:MM: 9am is 09:00 and 10pm is 22:00. repeat is once or daily. date is YYYY-MM-DD only for once, and only when they name a calendar day. utc_offset is +HH:MM or -HH:MM only when they name an offset; omit it to use the host offset. Confirm only when status is accepted, and include the id, clock time, offset, and whether it repeats. Do not invent a schedule. A prompt can use web_search for current headlines. Do not call research. The later message is text in this channel and does not attach a chart or a file.",
+            "description":"Save a reminder or a later model reply when the member asks to be messaged at a clock time. kind is reminder to send their words back, or prompt to run a reply then with text lookups. time is 24-hour HH:MM: 9am is 09:00 and 10pm is 22:00. repeat is once or daily. date is YYYY-MM-DD only for once, and only when they name a calendar day. utc_offset is +HH:MM or -HH:MM only when they name an offset; omit it to use the host offset. Confirm only when status is accepted, and include the id, clock time, offset, and whether it repeats. Do not invent a schedule. A prompt can use web_search for current headlines. Do not call research. The later message is text in this channel and does not attach a chart or a file.",
             "inputSchema":{"type":"object","properties":{
                 "kind":{"type":"string","enum":["reminder","prompt"],"description":"reminder sends the text back. prompt runs a model reply then."},
                 "text":{"type":"string","minLength":1,"maxLength":300,"description":"Reminder words, or the instruction to run later."},
@@ -165,7 +165,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name":"schedule_list",
-            "description":"List this member's reminders and scheduled replies in this server. Use when they ask what is scheduled.",
+            "description":"List this member's reminders and scheduled replies in this server. For entries marked other_channel, share only the ID and timing. Tell the member to ask in the original channel for the text. Never infer hidden details.",
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         }),
         json!({

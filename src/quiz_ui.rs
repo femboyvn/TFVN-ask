@@ -1,6 +1,6 @@
 use crate::{
     component_user_id, endpoints, ephemeral_notice, finish_send, load_channel_facts,
-    modal_input_text, modal_user_id, model_lock, quiz, respond, split_discord_message,
+    modal_input_text, modal_user_id, model_lock, quiz, respond, schedule, split_discord_message,
     visible_reply, BotResult, ChatScope, Handler, State,
 };
 use serenity::all::{
@@ -573,7 +573,7 @@ impl Handler {
             user,
             channel,
             phase: None,
-            allow_schedule: false,
+            schedule_mode: schedule::Mode::Disabled,
             allow_image: false,
             retouch_attachments: Default::default(),
         };

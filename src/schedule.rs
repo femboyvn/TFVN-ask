@@ -21,6 +21,35 @@ const FAIL_LIMIT: u32 = 3;
 const MIN_OFFSET_MINUTES: i32 = -12 * 60;
 const MAX_OFFSET_MINUTES: i32 = 14 * 60;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Disabled,
+    Manage,
+    Delivery,
+}
+
+impl Mode {
+    pub fn allows_tool(self, name: &str) -> bool {
+        match self {
+            Self::Disabled => !is_schedule_tool(name),
+            Self::Manage => true,
+            Self::Delivery => matches!(
+                name,
+                "weather"
+                    | "quote"
+                    | "current_time"
+                    | "calculate"
+                    | "roll_dice"
+                    | "define_word"
+                    | "search_encyclopedia"
+                    | "web_search"
+                    | "channel_context"
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -259,7 +288,7 @@ impl Store {
         jobs.sort_by_key(|job| (job.next_unix, job.id));
         Ok(json!({
             "status": "accepted",
-            "schedules": jobs.iter().map(public_job).collect::<Vec<_>>(),
+            "schedules": jobs.iter().map(|job| public_job(job, owner.channel_id)).collect::<Vec<_>>(),
         }))
     }
 
@@ -518,7 +547,7 @@ fn same_occurrence(existing: &Job, repeat: Repeat, requested_unix: Option<i64>) 
 }
 
 fn accepted_job(job: &Job, replaced: bool, offset_from_request: bool) -> Value {
-    let mut value = public_job(job);
+    let mut value = public_job(job, job.channel_id);
     if let Some(object) = value.as_object_mut() {
         object.insert("status".into(), json!("accepted"));
         object.insert("replaced".into(), json!(replaced));
@@ -534,18 +563,23 @@ fn accepted_job(job: &Job, replaced: bool, offset_from_request: bool) -> Value {
     value
 }
 
-fn public_job(job: &Job) -> Value {
-    json!({
+fn public_job(job: &Job, channel_id: u64) -> Value {
+    let mut value = json!({
         "id": job.id,
-        "kind": kind_name(job.kind),
         "repeat": repeat_name(job.repeat),
         "time": format_clock(job.hour, job.minute),
         "utc_offset": format_offset(job.utc_offset_minutes),
         "next_unix": job.next_unix,
         "discord_time": format!("<t:{}:F>", job.next_unix),
-        "channel_id": job.channel_id,
-        "text": job.text,
-    })
+    });
+    if job.channel_id == channel_id {
+        value["kind"] = json!(kind_name(job.kind));
+        value["channel_id"] = json!(job.channel_id);
+        value["text"] = json!(job.text);
+    } else {
+        value["other_channel"] = json!(true);
+    }
+    value
 }
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -795,6 +829,9 @@ fn split_offset_sign(text: &str) -> Result<(i32, &str), String> {
 }
 
 fn split_offset_parts(text: &str) -> Result<(i32, i32), String> {
+    if !text.is_ascii() {
+        return Err("UTC offset must look like +07:00 or -05:30.".into());
+    }
     let (hour, minute) = match text.len() {
         1 | 2 => (text, "0"),
         4 => (&text[..2], &text[2..]),
@@ -1126,6 +1163,16 @@ mod tests {
     }
 
     #[test]
+    fn schedule_create_rejects_malformed_unicode_offsets() {
+        for offset in ["+7時", "UTC-０5", "+🙂"] {
+            let mut args = reminder("stretch", "09:00", "daily");
+            args["utc_offset"] = json!(offset);
+            assert!(parse_tool("schedule_create", &args, 0, 1_700_000_000).is_err());
+        }
+        assert_eq!(parse_offset("+0730").unwrap(), 450);
+    }
+
+    #[test]
     fn next_clock_uses_tomorrow_after_the_local_time() {
         let now = local_unix(2026, Month::November, 15, 10, 0, 420);
         let next = next_clock(now, 9, 0, 420, None).unwrap();
@@ -1161,6 +1208,46 @@ mod tests {
         assert!(parse_tool("schedule_cancel", &json!({"id": "nope"}), 0, now).is_err());
         let long = "a".repeat(301);
         assert!(parse_tool("schedule_create", &reminder(&long, "09:00", "once"), 0, now).is_err());
+    }
+
+    #[test]
+    fn schedule_list_keeps_details_in_the_original_channel() {
+        let (mut store, path) = temp_store();
+        let elsewhere = Owner {
+            channel_id: 21,
+            ..owner()
+        };
+        let mut ops = Vec::new();
+        let request = parse_tool(
+            "schedule_create",
+            &reminder("stretch", "09:00", "daily"),
+            0,
+            1_700_000_000,
+        )
+        .unwrap();
+        let created = store.stage(request, owner(), &mut ops).unwrap();
+        store.apply(&ops).unwrap();
+        ops.clear();
+        let listed = store.stage(ToolRequest::List, elsewhere, &mut ops).unwrap();
+        let original = store.stage(ToolRequest::List, owner(), &mut ops).unwrap();
+        let id = created["id"].as_u64().unwrap();
+        store
+            .stage(ToolRequest::Cancel(id), elsewhere, &mut ops)
+            .unwrap();
+        let after_cancel = store.stage(ToolRequest::List, elsewhere, &mut ops).unwrap();
+        fs::remove_file(path).unwrap();
+
+        let summary = &listed["schedules"][0];
+        assert_eq!(summary["id"], id);
+        assert_eq!(summary["time"], "09:00");
+        assert!(summary.get("kind").is_none());
+        assert!(summary.get("text").is_none());
+        assert!(summary.get("channel_id").is_none());
+        assert_eq!(summary["other_channel"], true);
+        assert_eq!(original["schedules"][0]["kind"], "reminder");
+        assert_eq!(original["schedules"][0]["text"], "stretch");
+        assert_eq!(original["schedules"][0]["channel_id"], 20);
+        assert_eq!(after_cancel["schedules"], json!([]));
     }
 
     #[test]

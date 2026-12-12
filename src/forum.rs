@@ -1,7 +1,9 @@
 use crate::storage::ChatMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use serenity::all::{ChannelId, ChannelType, ForumTag, ForumTagId, GuildChannel, Message};
+use serenity::all::{
+    ChannelId, ChannelType, ForumTag, ForumTagId, GuildChannel, Message, ReactionType,
+};
 use serenity::http::Http;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -113,6 +115,8 @@ struct ForumState {
     activated_at_ms: u64,
     #[serde(default)]
     titled_threads: BTreeSet<u64>,
+    #[serde(default)]
+    paused_threads: BTreeSet<u64>,
 }
 
 impl ForumState {
@@ -134,6 +138,7 @@ impl ForumState {
                     forum_id: forum_id.get(),
                     activated_at_ms: now_ms,
                     titled_threads: BTreeSet::new(),
+                    paused_threads: BTreeSet::new(),
                 };
                 state
                     .save(path)
@@ -174,7 +179,11 @@ impl ForumRuntime {
         Self::load_or_create_at(forum_id, path, activated_at_ms)
     }
 
-    fn load_or_create_at(forum_id: ChannelId, path: PathBuf, now_ms: u64) -> Result<Self, String> {
+    pub(super) fn load_or_create_at(
+        forum_id: ChannelId,
+        path: PathBuf,
+        now_ms: u64,
+    ) -> Result<Self, String> {
         let state = ForumState::load_or_create(&path, forum_id, now_ms)?;
         Ok(Self {
             forum_id,
@@ -259,6 +268,46 @@ impl ForumRuntime {
             .get(&default_tag)
             .ok_or("Default forum model tag is missing")?;
         Ok((model, Some(default_tag)))
+    }
+
+    pub async fn is_paused(&self, thread_id: ChannelId) -> bool {
+        self.state
+            .lock()
+            .await
+            .paused_threads
+            .contains(&thread_id.get())
+    }
+
+    /// Only the turn that enters a pause should react. Keep the in-process
+    /// decision even if the state file is temporarily unavailable.
+    pub async fn set_paused(&self, thread_id: ChannelId, paused: bool) -> bool {
+        let mut state = self.state.lock().await;
+        let changed = if paused {
+            state.paused_threads.insert(thread_id.get())
+        } else {
+            state.paused_threads.remove(&thread_id.get())
+        };
+        if changed {
+            if let Err(error) = state.save(&self.path) {
+                eprintln!("Could not save pause state for forum thread {thread_id}: {error}");
+            }
+        }
+        changed
+    }
+
+    pub async fn pause_for_member_chat(&self, http: &Http, message: &Message) {
+        if !self.set_paused(message.channel_id, true).await {
+            return;
+        }
+        if let Err(error) = message
+            .react(http, ReactionType::Unicode("😡".into()))
+            .await
+        {
+            eprintln!(
+                "Could not react to forum interruption {}: {error}",
+                message.id
+            );
+        }
     }
 
     pub async fn is_titled(&self, thread_id: ChannelId) -> bool {
@@ -384,6 +433,88 @@ pub fn has_answer_for(message_id: u64, recent: &[ForumMessage], bot_id: u64) -> 
             && item.reference_id == Some(message_id)
             && !is_operational_reply(&item.content)
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    KnownSphere,
+    Member,
+    Other,
+    Unclear,
+}
+
+pub fn audience(
+    message: &Message,
+    direct_reply: Option<&Message>,
+    bot_id: u64,
+    wake_names: &[String],
+) -> Audience {
+    if crate::mentions_bot(message, bot_id)
+        || direct_reply.is_some_and(|m| m.author.id.get() == bot_id)
+        || crate::strip_wake_name(&message.content, wake_names).is_some()
+    {
+        return Audience::KnownSphere;
+    }
+    if direct_reply.is_some_and(|m| !m.author.bot && m.author.id != message.author.id) {
+        return Audience::Member;
+    }
+    let text = message.content.trim_start();
+    if let Some(user) = message.mentions.iter().find(|user| {
+        text.starts_with(&format!("<@{}>", user.id))
+            || text.starts_with(&format!("<@!{}>", user.id))
+    }) {
+        return if user.bot || user.id == message.author.id {
+            Audience::Other
+        } else {
+            Audience::Member
+        };
+    }
+    if direct_reply.is_some()
+        || message
+            .mention_roles
+            .iter()
+            .any(|role| text.starts_with(&format!("<@&{role}>")))
+    {
+        return Audience::Other;
+    }
+    Audience::Unclear
+}
+
+pub fn classification_input(
+    current: &ForumMessage,
+    recent: &[ForumMessage],
+    bot_id: u64,
+) -> Option<Value> {
+    if current.content.is_empty() {
+        return None;
+    }
+    // Use actual message order here. A late answer can belong in chat history
+    // without having been visible to the member when they wrote this comment.
+    let mut prior = recent
+        .iter()
+        .filter(|m| m.id < current.id && !m.content.is_empty())
+        .filter(|m| !m.is_bot || (m.author_id == bot_id && !is_operational_reply(&m.content)))
+        .collect::<Vec<_>>();
+    prior.sort_by_key(|m| m.id);
+    prior.dedup_by_key(|m| m.id);
+    let prior = &prior[prior.len().saturating_sub(5)..];
+    if !prior
+        .iter()
+        .any(|m| !m.is_bot && m.author_id != current.author_id)
+    {
+        return None;
+    }
+    let line = |m: &ForumMessage| {
+        json!({
+            "author": m.author_name,
+            "bot": m.author_id == bot_id,
+            "text": m.content.chars().take(1000).collect::<String>(),
+        })
+    };
+    Some(json!({
+        "previous": prior.iter().copied().map(line).collect::<Vec<_>>(),
+        "latest": line(current),
+    }))
 }
 
 fn normalize_media(content_type: &str) -> String {
@@ -1077,6 +1208,7 @@ mod tests {
                 forum_id: 10,
                 activated_at_ms: 1,
                 titled_threads: BTreeSet::new(),
+                paused_threads: BTreeSet::new(),
             }),
             path: PathBuf::new(),
             model_tags: HashMap::from([
@@ -1139,6 +1271,103 @@ mod tests {
         assert_eq!(changed.activated_at_ms, 300);
         assert!(!changed.is_titled(ChannelId::new(20)).await);
         let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn pauses_survive_restart_without_changing_legacy_activation_or_titles() {
+        let path = std::env::temp_dir().join(format!(
+            "knowsphere-forum-pauses-{}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            r#"{"forum_id":10,"activated_at_ms":100,"titled_threads":[20]}"#,
+        )
+        .unwrap();
+        let load =
+            |id| ForumRuntime::load_or_create_at(ChannelId::new(id), path.clone(), 200).unwrap();
+        let first = load(10);
+        let a = ChannelId::new(20);
+        let b = ChannelId::new(21);
+        assert!(!first.is_paused(a).await);
+        assert!(first.set_paused(a, true).await);
+        assert!(!first.set_paused(a, true).await);
+        assert!(!first.is_paused(b).await);
+        first.mark_titled(b).await.unwrap();
+        let restarted = load(10);
+        assert_eq!(restarted.activated_at_ms, 100);
+        assert!(restarted.is_titled(a).await && restarted.is_titled(b).await);
+        assert!(restarted.is_paused(a).await);
+        assert!(restarted.set_paused(b, true).await);
+        assert!(restarted.set_paused(a, false).await);
+        let resumed = load(10);
+        assert!(!resumed.is_paused(a).await);
+        assert!(resumed.is_paused(b).await);
+        assert!(!load(11).is_paused(b).await);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn member_address_requires_another_human_or_their_leading_mention() {
+        let mut alice = Message::default();
+        alice.author.id = serenity::all::UserId::new(1);
+        let mut bob = Message::default();
+        bob.author.id = serenity::all::UserId::new(2);
+        let mut bot = Message::default();
+        bot.author.id = serenity::all::UserId::new(3);
+        bot.author.bot = true;
+        assert_eq!(audience(&bob, Some(&alice), 42, &[]), Audience::Member);
+        assert_eq!(audience(&bob, Some(&bob), 42, &[]), Audience::Other);
+        assert_eq!(audience(&bob, Some(&bot), 42, &[]), Audience::Other);
+        bob.mentions = vec![alice.author.clone(), bob.author.clone(), bot.author.clone()];
+        for (text, expected) in [
+            ("  <@1> you asked yesterday!", true),
+            ("<@!1>, hôm qua cậu hỏi rồi mà!", true),
+            ("Look at <@1>", false),
+            ("<@2> self", false),
+            ("<@3> other bot", false),
+            ("<@4> unknown", false),
+            ("<@&1> role", false),
+        ] {
+            bob.content = text.into();
+            assert_eq!(
+                audience(&bob, None, 42, &[]) == Audience::Member,
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn classification_requires_recent_text_from_another_member_and_uses_only_five_prior_messages() {
+        let mut latest = item(10, 1, false, None, "Ừ, mình quên mất rồi");
+        latest
+            .attachments
+            .push(attached(11, "private.txt", "text/plain", 10));
+        let mut prior = vec![
+            item(11, 2, false, None, "future"),
+            latest.clone(),
+            item(9, 3, true, None, "other bot"),
+            item(8, 99, true, Some(7), "Please wait 3 more seconds"),
+            item(7, 1, false, None, "five"),
+            item(6, 99, true, Some(5), "four"),
+            item(5, 1, false, None, "three"),
+            item(4, 1, false, None, "two"),
+            item(3, 1, false, None, "one"),
+            item(2, 2, false, None, "too old"),
+        ];
+        assert!(classification_input(&latest, &prior, 99).is_none());
+        prior[4] = item(7, 2, false, None, "Cậu hỏi rồi mà.");
+        let input = classification_input(&latest, &prior, 99).unwrap();
+        assert_eq!(input["latest"]["text"], "Ừ, mình quên mất rồi");
+        assert!(!input.to_string().contains("private.txt"));
+        let previous = input["previous"].as_array().unwrap();
+        assert_eq!(previous.len(), 5);
+        assert_eq!(previous[0]["text"], "one");
+        assert_eq!(previous[3]["bot"], true);
+        assert_eq!(previous[4]["text"], "Cậu hỏi rồi mà.");
+        latest.content.clear();
+        assert!(classification_input(&latest, &prior, 99).is_none());
     }
 
     #[test]

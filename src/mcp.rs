@@ -152,7 +152,7 @@ impl MemoryServer {
                 Ok(json!({
                     "enabled":enabled,
                     "preferences": if enabled { self.memories.preferences(&member_key) } else { Default::default() },
-                    "history": if enabled { self.conversations.get(conversation_key.as_deref().unwrap()) } else { vec![] }
+                    "history": if enabled { self.conversations.requester_history(conversation_key.as_deref().unwrap()) } else { &[] }
                 }))
             }
             "conversation_append" => {
@@ -488,6 +488,22 @@ pub struct MemoryMcp {
     skill_slots: Arc<Semaphore>,
     model_tools: Vec<Value>,
     chat_tools: Vec<Value>,
+}
+
+#[cfg(test)]
+pub(super) fn observe_calls(client: &mut MemoryMcp) -> mpsc::UnboundedReceiver<String> {
+    let (names, observed) = mpsc::unbounded_channel();
+    let (sender, mut calls) = mpsc::channel(8);
+    let transport = std::mem::replace(&mut client.calls, sender);
+    tokio::spawn(async move {
+        while let Some(call) = calls.recv().await {
+            let _ = names.send(call.params["name"].as_str().unwrap().to_owned());
+            if transport.send(call).await.is_err() {
+                break;
+            }
+        }
+    });
+    observed
 }
 
 fn model_tools_from_available(
@@ -1195,6 +1211,80 @@ mod tests {
 
         let _ = std::fs::remove_file(conversation_path);
         let _ = std::fs::remove_file(memory_path);
+    }
+
+    #[test]
+    fn memory_context_only_returns_requester_history_across_upgrades_and_quiz_writes() {
+        let (conversations, memories) = temp_pair("requester-history");
+        let old = json!([{"role":"user","content":"old quote"},{"role":"assistant","content":"old answer"}]);
+        std::fs::write(
+            &conversations,
+            json!({
+                "1:3:2": old,
+                "1:4:2": {"history": old, "quiz": {"revision":11, "active":null, "replies":{}}},
+                "1:3:5": old,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &memories,
+            json!({
+                "1:2":{"enabled":true,"preferences":{"nickname":"Momo"}},
+                "1:5":{"enabled":false}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let load = || MemoryServer::new(conversations.clone(), memories.clone());
+        let mut server = load();
+        for channel in [3, 4] {
+            let scope = json!({"guild_id":1, "channel_id":channel, "user_id":2});
+            let context = server.call("memory_context", &scope).unwrap();
+            assert_eq!(context["preferences"]["nickname"], "Momo");
+            assert_eq!(context["history"], json!([]));
+            server.call("conversation_append", &json!({
+                "guild_id":1,"channel_id":channel,"user_id":2,"prompt":"new request","response":"new answer"
+            })).unwrap();
+        }
+        server
+            .call(
+                "quiz_commit",
+                &json!({
+                    "guild_id":1,"user_id":2,"channel_id":4,"message_id":12,
+                    "revision":11,"change":{"active":null,"text":"quiz"},"label":"test/model"
+                }),
+            )
+            .unwrap();
+        let mut restarted = load();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&conversations).unwrap()).unwrap();
+        for channel in [3, 4] {
+            let scope = json!({"guild_id":1, "channel_id":channel, "user_id":2});
+            let context = restarted.call("memory_context", &scope).unwrap();
+            assert_eq!(
+                context["history"],
+                json!([
+                    {"role":"user","content":"new request"},{"role":"assistant","content":"new answer"}
+                ])
+            );
+            assert_eq!(saved[format!("1:{channel}:2")]["history"], old);
+        }
+        let off = restarted
+            .call(
+                "memory_context",
+                &json!({"guild_id":1,"channel_id":3,"user_id":5}),
+            )
+            .unwrap();
+        assert_eq!(off["enabled"], false);
+        restarted
+            .call("memory_forget", &json!({"guild_id":1, "user_id":2}))
+            .unwrap();
+        let erased: Value =
+            serde_json::from_slice(&std::fs::read(&conversations).unwrap()).unwrap();
+        assert!(erased.get("1:3:2").is_none() && erased.get("1:4:2").is_none());
+        assert!(erased.get("1:3:5").is_some());
+        std::fs::remove_file(conversations).unwrap();
+        std::fs::remove_file(memories).unwrap();
     }
 
     #[test]

@@ -55,35 +55,16 @@ fn save_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-#[derive(Clone, Serialize)]
-#[serde(untagged)]
-enum ConversationRow {
-    History(Vec<ChatMessage>),
-    WithQuiz {
-        history: Vec<ChatMessage>,
-        quiz: quiz::Journal,
-    },
-}
-
-impl ConversationRow {
-    fn history(&self) -> &Vec<ChatMessage> {
-        match self {
-            Self::History(history) | Self::WithQuiz { history, .. } => history,
-        }
-    }
-
-    fn history_mut(&mut self) -> &mut Vec<ChatMessage> {
-        match self {
-            Self::History(history) | Self::WithQuiz { history, .. } => history,
-        }
-    }
-
-    fn quiz(&self) -> Option<&quiz::Journal> {
-        match self {
-            Self::WithQuiz { quiz, .. } => Some(quiz),
-            Self::History(_) => None,
-        }
-    }
+#[derive(Clone, Default, Serialize)]
+struct ConversationRow {
+    // Older prompts may quote unrelated Discord messages. Preserve them on
+    // disk, but never promote them when a new turn or quiz rewrites this row.
+    #[serde(rename = "history", skip_serializing_if = "Vec::is_empty")]
+    legacy_history: Vec<ChatMessage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    requester_only_history: Vec<ChatMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quiz: Option<quiz::Journal>,
 }
 
 pub struct ConversationStore {
@@ -97,29 +78,26 @@ impl ConversationStore {
         let mut rows = BTreeMap::new();
         if let Some(Value::Object(data)) = read_json(&path) {
             for (key, value) in data {
-                if let Some(messages) = conversation_messages(&value) {
-                    rows.insert(key, ConversationRow::History(messages));
-                } else if value.is_object() {
-                    let history = value.get("history").and_then(conversation_messages);
-                    let quiz = value.get("quiz").and_then(|value| {
-                        serde_json::from_value::<quiz::Journal>(value.clone()).ok()
-                    });
-                    match (history, quiz) {
-                        (history, Some(mut quiz)) => {
-                            quiz.restore_quiz_launcher();
-                            rows.insert(
-                                key,
-                                ConversationRow::WithQuiz {
-                                    history: history.unwrap_or_default(),
-                                    quiz,
-                                },
-                            );
-                        }
-                        (Some(history), None) => {
-                            rows.insert(key, ConversationRow::History(history));
-                        }
-                        (None, None) => {}
-                    }
+                let legacy = conversation_messages(&value)
+                    .or_else(|| value.get("history").and_then(conversation_messages));
+                let history = value
+                    .get("requester_only_history")
+                    .and_then(conversation_messages);
+                let mut quiz = value
+                    .get("quiz")
+                    .and_then(|value| serde_json::from_value::<quiz::Journal>(value.clone()).ok());
+                if let Some(journal) = &mut quiz {
+                    journal.restore_quiz_launcher();
+                }
+                if legacy.is_some() || history.is_some() || quiz.is_some() {
+                    rows.insert(
+                        key,
+                        ConversationRow {
+                            legacy_history: legacy.unwrap_or_default(),
+                            requester_only_history: history.unwrap_or_default(),
+                            quiz,
+                        },
+                    );
                 }
             }
         }
@@ -130,19 +108,19 @@ impl ConversationStore {
         }
     }
 
-    pub fn get(&self, key: &str) -> Vec<ChatMessage> {
+    pub fn requester_history(&self, key: &str) -> &[ChatMessage] {
         self.rows
             .get(key)
-            .map(|row| row.history().clone())
+            .map(|row| row.requester_only_history.as_slice())
             .unwrap_or_default()
     }
 
     pub fn append_turn(&mut self, key: &str, prompt: &str, response: &str) -> io::Result<()> {
-        let messages = self
+        let messages = &mut self
             .rows
             .entry(key.to_owned())
-            .or_insert_with(|| ConversationRow::History(Vec::new()))
-            .history_mut();
+            .or_default()
+            .requester_only_history;
         messages.push(ChatMessage::new("user", prompt));
         messages.push(ChatMessage::new("assistant", response));
         if messages.len() > MAX_HISTORY_MESSAGES {
@@ -220,7 +198,7 @@ impl ConversationStore {
 
     fn durable_quiz(&self, key: &str, enabled: bool) -> Option<&quiz::Journal> {
         enabled
-            .then(|| self.rows.get(key).and_then(ConversationRow::quiz))
+            .then(|| self.rows.get(key).and_then(|row| row.quiz.as_ref()))
             .flatten()
     }
 
@@ -261,15 +239,12 @@ impl ConversationStore {
             journal.replies.insert(message_id, reply.clone());
             return Ok(reply);
         }
-        let mut journal = self.durable_quiz(key, enabled).cloned().unwrap_or_default();
+        let mut row = self.rows.get(key).cloned().unwrap_or_default();
+        let journal = row.quiz.get_or_insert_with(quiz::Journal::default);
         journal.revision = Some(message_id);
         journal.outcome = change.outcome;
         journal.active = change.active;
         journal.replies.insert(message_id, reply.clone());
-        let row = ConversationRow::WithQuiz {
-            history: self.get(key),
-            quiz: journal,
-        };
         let previous = self.rows.insert(key.to_owned(), row);
         if let Err(error) = save_json(&self.path, &self.rows) {
             self.rows.remove(key);
@@ -582,13 +557,14 @@ mod tests {
         let file = path("conversations.json");
         fs::write(&file, r#"{"1:10:2":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}],"1:11:2":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}],"2:10:2":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}],"bad":[{"role":"user","content":"hi"}]}"#).unwrap();
         let mut store = ConversationStore::load(file.clone());
-        assert_eq!(store.get("1:10:2").len(), 2);
-        assert!(store.get("bad").is_empty());
+        assert_eq!(store.rows["1:10:2"].legacy_history.len(), 2);
+        assert!(store.requester_history("1:10:2").is_empty());
+        assert!(!store.rows.contains_key("bad"));
         store.reset_member("1:2").unwrap();
         let reopened = ConversationStore::load(file.clone());
-        assert!(reopened.get("1:10:2").is_empty());
-        assert!(reopened.get("1:11:2").is_empty());
-        assert_eq!(reopened.get("2:10:2").len(), 2);
+        assert!(!reopened.rows.contains_key("1:10:2"));
+        assert!(!reopened.rows.contains_key("1:11:2"));
+        assert_eq!(reopened.rows["2:10:2"].legacy_history.len(), 2);
         let _ = fs::remove_file(file);
     }
 
@@ -650,12 +626,12 @@ mod tests {
         )
         .unwrap();
         let store = ConversationStore::load(history.clone());
-        let kept = store.get("1:2:9");
+        let kept = &store.rows["1:2:9"].legacy_history;
         assert_eq!(kept.len(), 10);
         assert_eq!(kept[0].content, "u1");
         assert_eq!(kept.last().expect("newest turn").content, "a5");
-        assert!(store.get("1:2:1").is_empty());
-        assert!(store.get("1:2:2").is_empty());
+        assert!(!store.rows.contains_key("1:2:1"));
+        assert!(!store.rows.contains_key("1:2:2"));
         let _ = fs::remove_file(history);
     }
 
@@ -691,11 +667,11 @@ mod tests {
                 .append_turn("1:2:3", &format!("user {index}"), &format!("bot {index}"))
                 .unwrap();
         }
-        let kept = store.get("1:2:3");
+        let kept = store.requester_history("1:2:3");
         assert_eq!(kept.len(), MAX_HISTORY_MESSAGES);
         assert_eq!(kept[0].content, "user 1");
         store.reset("1:2:3").unwrap();
-        assert!(store.get("1:2:3").is_empty());
+        assert!(store.requester_history("1:2:3").is_empty());
         store.reset_member("no-colon").unwrap();
         let _ = fs::remove_file(&history);
 

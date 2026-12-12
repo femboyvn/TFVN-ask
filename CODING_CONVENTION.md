@@ -90,11 +90,11 @@ Loaders are tolerant. `read_json` turns a missing file into `None` and logs any 
 
 The runtime is `tokio` with `rt-multi-thread`. Serenity handlers are `async`. CPU work in this crate is tiny and stays inline.
 
-`State` is `Arc<State>` inside `Handler`. Maps use `tokio::sync::Mutex`. `bot_id` is an `AtomicU64`. The MCP client holds its stdio transport in a `Mutex` so tool calls stay ordered. Clone an `Arc<Mutex<()>>` out of `member_locks` and lock it after releasing the map lock, the way `lock_for` does.
+`State` is `Arc<State>` inside `Handler`. Maps use `tokio::sync::Mutex`. `bot_id` is an `AtomicU64`. The MCP transport has one writer and one reader. Match responses by JSON-RPC ID. Keep memory and quiz operations ordered in the child. Only read-only skills run in parallel there.
 
-Lock order for a forum message is the thread lock, then the cooldown map. Normal chat locks the member mutex only after cooldown. Do not hold a member lock across `lock_for`.
+Use `Turns::enter` for a conversation and keep the returned `Turn` through delivery and history writes. Use `enter_forum_if` for incoming messages when forum mode is enabled. It reserves the thread before checking eligibility. Release the registry mutex before waiting for a conversation. Acquire the conversation before taking shared access to member memory. Use `Turn::with_exclusive_memory` for erasure and opt-out changes.
 
-Cooldown keys are `{guild}:{user}`. The forum thread lock key is `forum:{channel_id}`. Store keys are documented in `CODEBASE.md` and parsed, not sliced by hand, in `reset_member` and `valid_member_key`.
+Guild turns use `{guild}:{channel}:{user}`. Forum turns use `forum:{channel_id}`. Cooldowns always include the guild, channel and member. Member preferences still use `{guild}:{user}`. Store keys are documented in `CODEBASE.md` and parsed in `reset_member` and `valid_member_key`.
 
 ## HTTP
 

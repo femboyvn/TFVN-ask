@@ -17,6 +17,7 @@ mod schedule;
 mod skills;
 mod storage;
 mod tool_metrics;
+mod turns;
 mod web_search;
 
 use forum::{ForumMessage, ForumRuntime};
@@ -47,6 +48,7 @@ use std::time::{Duration, Instant};
 use storage::{ChatMessage, Preferences};
 use tokio::sync::Mutex;
 use tool_metrics::Outcome;
+use turns::{Chat, Turn, Turns};
 
 type BotResult<T> = Result<T, Box<serenity::Error>>;
 
@@ -54,7 +56,6 @@ const MAX_REFERENCE_DEPTH: usize = 8;
 const MAX_DISCORD_MESSAGE_LENGTH: usize = 1900;
 const MAX_REPORT_TRANSCRIPT_CHARS: usize = 16_000;
 const MAX_REPORT_MESSAGE_CHARS: usize = 600;
-const COOLDOWN_SECONDS: u64 = 8;
 const RETRY_EMOJI: &str = "🔄";
 const CHANGE_MODEL_BUTTON: &str = "change-model";
 const MODEL_PICK_PREFIX: &str = "model-pick:";
@@ -66,6 +67,7 @@ const CHOICE_MODAL_PREFIX: &str = "plan-choice-custom:";
 const INPUT_MODAL_PREFIX: &str = "plan-input:";
 const PLAN_AGAIN_PREFIX: &str = "plan-again:";
 const EMPTY_COMPLETION_TRIES: u32 = 3;
+const MAX_MEMORY_CALLS: usize = 6;
 const MAX_SELECT_OPTIONS: usize = 25;
 const MAX_SELECT_CHARS: usize = 100;
 const DISCORD_SEND_TIMEOUT: Duration = Duration::from_secs(20);
@@ -285,6 +287,7 @@ struct MemoryContext {
 struct MemoryAction {
     notes: Vec<String>,
     skip_history: bool,
+    reload_quiz: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -433,8 +436,7 @@ struct State {
     memory_mcp: MemoryMcp,
     image_generation: image_generation::ImageGeneration,
     retouch_cache: retouch_zip::Cache,
-    member_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    last_request: Mutex<HashMap<String, Instant>>,
+    turns: Turns,
     bot_id: AtomicU64,
     forum: Option<ForumRuntime>,
     forum_channel_cache: Mutex<HashMap<ChannelId, bool>>,
@@ -445,37 +447,6 @@ struct State {
 }
 
 impl State {
-    async fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.member_locks
-            .lock()
-            .await
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
-    async fn cooldown_remaining(&self, key: &str) -> u64 {
-        let mut requests = self.last_request.lock().await;
-        let now = Instant::now();
-        if let Some(last) = requests.get(key) {
-            let remaining = cooldown_left_since(*last, now);
-            if remaining > 0 {
-                return remaining;
-            }
-        }
-        requests.insert(key.to_owned(), now);
-        0
-    }
-
-    /// Seconds left on the member cooldown. Does not record a new request.
-    async fn cooldown_left(&self, key: &str) -> u64 {
-        let requests = self.last_request.lock().await;
-        requests
-            .get(key)
-            .map(|last| cooldown_left_since(*last, Instant::now()))
-            .unwrap_or(0)
-    }
-
     fn chat_model_for(&self, lock_key: &str) -> String {
         let locked = self.model_locks.get(lock_key);
         let override_model = model_override();
@@ -1360,38 +1331,78 @@ impl State {
         forum::clean_title(&proposed, question)
     }
 
-    async fn route_memory(
-        &self,
-        user_message: &str,
-        guild: u64,
-        user: u64,
-    ) -> Result<MemoryAction, String> {
+    async fn append_conversation(&self, turn: &Turn, prompt: &str, response: &str) {
+        let chat = turn.chat;
+        if let Err(error) = self
+            .memory_mcp
+            .call(
+                "conversation_append",
+                json!({"prompt":prompt,"response":response}),
+                chat.guild,
+                chat.user,
+                Some(chat.channel),
+            )
+            .await
+        {
+            eprintln!("Could not persist a conversation turn through MCP: {error}");
+        }
+    }
+
+    async fn route_memory(&self, turn: Turn, user_message: Option<&str>) -> (Turn, MemoryAction) {
+        let Some(user_message) = user_message else {
+            return (turn, MemoryAction::default());
+        };
         let messages = [
             ChatMessage::new("system", MEMORY_ROUTER_PROMPT),
             ChatMessage::new("user", user_message),
         ];
-        let response = self
+        let response = match self
             .complete_message(&messages, Some(self.memory_mcp.model_tools()), 30)
-            .await?;
-        let calls = response
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("message"))
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                eprintln!("Memory routing failed: {error}");
+                let action = MemoryAction {
+                    notes: vec![format!(
+                        "Memory tools were unavailable: {error}. No memory action was confirmed."
+                    )],
+                    ..MemoryAction::default()
+                };
+                return (turn, action);
+            }
+        };
+        let calls = assistant_message(&response)
             .and_then(|message| message.get("tool_calls"))
             .and_then(Value::as_array)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
+        self.apply_memory_calls(turn, calls).await
+    }
+
+    async fn apply_memory_calls(&self, turn: Turn, calls: &[Value]) -> (Turn, MemoryAction) {
+        let tools = self.call_memory_tools(calls, turn.chat);
+        if !calls.iter().take(MAX_MEMORY_CALLS).any(|call| {
+            matches!(
+                tool_function_name(call),
+                "memory_forget" | "memory_off" | "memory_on"
+            )
+        }) {
+            return (turn, tools.await);
+        }
+        let (turn, mut action) = turn.with_exclusive_memory(tools).await;
+        // Another channel could have erased the quiz while we waited for exclusive access.
+        action.reload_quiz = true;
+        (turn, action)
+    }
+
+    async fn call_memory_tools(&self, calls: &[Value], chat: Chat) -> MemoryAction {
         let mut action = MemoryAction::default();
         if calls.is_empty() {
             action.notes.push("No memory action was performed.".into());
         }
-        for call in calls.iter().take(6) {
-            let name = call
-                .get("function")
-                .and_then(|function| function.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+        for call in calls.iter().take(MAX_MEMORY_CALLS) {
+            let name = tool_function_name(call);
             if !self
                 .memory_mcp
                 .model_tools()
@@ -1425,7 +1436,7 @@ impl State {
             };
             match self
                 .memory_mcp
-                .call(name, arguments, guild, user, None)
+                .call(name, arguments, chat.guild, chat.user, None)
                 .await
             {
                 Ok(result) => {
@@ -1437,12 +1448,12 @@ impl State {
                 Err(error) => action.notes.push(format!("{name} failed: {error}")),
             }
         }
-        if calls.len() > 6 {
+        if calls.len() > MAX_MEMORY_CALLS {
             action
                 .notes
                 .push("Additional memory tool calls were skipped.".into());
         }
-        Ok(action)
+        action
     }
 }
 
@@ -2807,15 +2818,6 @@ fn model_override() -> Option<String> {
     MODEL_OVERRIDE.try_with(Clone::clone).ok()
 }
 
-fn cooldown_left_since(last: Instant, now: Instant) -> u64 {
-    let remaining = Duration::from_secs(COOLDOWN_SECONDS).saturating_sub(now.duration_since(last));
-    if remaining.is_zero() {
-        0
-    } else {
-        remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
-    }
-}
-
 fn model_pick_id(asker: u64, question: u64) -> String {
     format!("{MODEL_PICK_PREFIX}{asker}:{question}")
 }
@@ -3582,7 +3584,6 @@ struct ChoiceTurn<'a> {
 
 struct OpenedForum {
     questions: Vec<PlanQuestion>,
-    guild: u64,
     current: ForumMessage,
     typed_for_memory: String,
     starter: Message,
@@ -3593,8 +3594,6 @@ struct OpenedForum {
 
 struct ForumReady {
     questions: Vec<PlanQuestion>,
-    guild: u64,
-    user: u64,
     model: String,
     phase: Option<PlanPhase>,
     history: Vec<forum::ForumContextTurn>,
@@ -3604,7 +3603,14 @@ struct ForumReady {
     starter_view: ForumMessage,
     typed_for_memory: String,
     thread: GuildChannel,
-    lock_key: String,
+}
+
+fn message_chat(message: &Message) -> Option<Chat> {
+    Some(Chat::new(
+        message.guild_id?.get(),
+        message.channel_id.get(),
+        message.author.id.get(),
+    ))
 }
 
 struct Handler {
@@ -3672,14 +3678,10 @@ impl Handler {
         ctx: &Context,
         message: &Message,
         repeat: bool,
+        turn: Turn,
     ) -> BotResult<()> {
-        let Some(guild) = message.guild_id else {
-            return Ok(());
-        };
-        let member_key = format!("{guild}:{}", message.author.id);
-        let lock = self.state.lock_for(&member_key).await;
-        let _member_guard = lock.lock().await;
-        let Some(mut ready) = self.begin_forum_answer(ctx, message, repeat).await? else {
+        let chat = turn.chat;
+        let Some(mut ready) = self.begin_forum_answer(ctx, message, repeat, &turn).await? else {
             return Ok(());
         };
         let mut quiz = self.quiz_turn(message, &ready.typed_for_memory).await;
@@ -3725,19 +3727,14 @@ impl Handler {
             &ready.fetch_plan.skipped,
             &downloads,
         );
-        let action = self
-            .forum_memory_action(
-                &ready.typed_for_memory,
-                &ready.current.content,
-                ready.guild,
-                ready.user,
-            )
-            .await;
-        if action.skip_history {
+        let memory_text =
+            (!ready.current.content.is_empty()).then_some(ready.typed_for_memory.as_str());
+        let (turn, action) = self.state.route_memory(turn, memory_text).await;
+        if action.reload_quiz {
             quiz = self.quiz_turn(message, &ready.typed_for_memory).await;
         }
         let channel_facts =
-            resolve_channel_facts(ctx.http.as_ref(), &ready.thread, ready.guild).await;
+            resolve_channel_facts(ctx.http.as_ref(), &ready.thread, chat.guild).await;
         let result = self
             .state
             .generate_chat_response(
@@ -3745,9 +3742,9 @@ impl Handler {
                 ChatScope {
                     quiz: quiz.as_ref().filter(|_| ready.phase.is_none()),
                     questions: &ready.questions,
-                    guild: ready.guild,
-                    user: ready.user,
-                    channel: message.channel_id.get(),
+                    guild: chat.guild,
+                    user: chat.user,
+                    channel: chat.channel,
                     phase: ready.phase,
                     schedule_mode: schedule::Mode::Manage,
                     allow_image: !ready.current.content.trim().is_empty(),
@@ -3773,20 +3770,8 @@ impl Handler {
                 .await;
             }
         };
-        deliver_generated(
-            &self.state,
-            ctx,
-            message,
-            &generated,
-            message.author.id.get(),
-            true,
-        )
-        .await?;
-        if let Err(error) = self
-            .state
-            .model_locks
-            .remember(&ready.lock_key, &generated.label)
-        {
+        deliver_generated(&self.state, ctx, message, &generated, chat.user, true).await?;
+        if let Err(error) = self.state.model_locks.remember(&turn.key, &generated.label) {
             eprintln!("Could not save the model lock: {error}");
         }
         self.title_untitled_forum(ctx, message, &ready).await;
@@ -3798,12 +3783,16 @@ impl Handler {
         ctx: &Context,
         message: &Message,
         repeat: bool,
+        turn: &Turn,
     ) -> BotResult<Option<ForumReady>> {
-        let Some(mut opened) = self.open_forum_turn(ctx, message, repeat).await? else {
+        let Some(mut opened) = self
+            .open_forum_turn(ctx, message, repeat, turn.chat)
+            .await?
+        else {
             return Ok(None);
         };
         let Some(model) = self
-            .choose_forum_model(ctx, message, &mut opened.thread)
+            .choose_forum_model(ctx, message, &mut opened.thread, &turn.key)
             .await?
         else {
             return Ok(None);
@@ -3820,8 +3809,6 @@ impl Handler {
         let fetch_plan = forum::plan_attachment_fetches(&history, &opened.current.attachments);
         Ok(Some(ForumReady {
             questions: opened.questions,
-            guild: opened.guild,
-            user: message.author.id.get(),
             model,
             phase,
             history,
@@ -3831,7 +3818,6 @@ impl Handler {
             starter_view,
             typed_for_memory: opened.typed_for_memory,
             thread: opened.thread,
-            lock_key: model_lock::forum_key(message.channel_id.get()),
         }))
     }
 
@@ -3840,10 +3826,8 @@ impl Handler {
         ctx: &Context,
         message: &Message,
         repeat: bool,
+        chat: Chat,
     ) -> BotResult<Option<OpenedForum>> {
-        let Some(guild) = message.guild_id else {
-            return Ok(None);
-        };
         if self.state.forum.is_none() {
             return Ok(None);
         }
@@ -3875,8 +3859,7 @@ impl Handler {
         if !repeat && forum::has_answer_for(message.id.get(), &recent, bot_id) {
             return Ok(None);
         }
-        let member_key = format!("{}:{}", guild.get(), message.author.id.get());
-        let remaining = self.state.cooldown_remaining(&member_key).await;
+        let remaining = self.state.turns.cooldown_remaining(chat).await;
         if remaining > 0 {
             reply(
                 ctx,
@@ -3908,7 +3891,6 @@ impl Handler {
         };
         Ok(Some(OpenedForum {
             questions,
-            guild: guild.get(),
             current,
             typed_for_memory,
             starter,
@@ -3923,13 +3905,13 @@ impl Handler {
         ctx: &Context,
         message: &Message,
         thread: &mut GuildChannel,
+        key: &str,
     ) -> BotResult<Option<String>> {
         let Some(forum) = &self.state.forum else {
             return Ok(None);
         };
         let override_model = model_override();
-        let lock_key = model_lock::forum_key(message.channel_id.get());
-        let locked = self.state.model_locks.get(&lock_key);
+        let locked = self.state.model_locks.get(key);
         if let Some(label) =
             model_lock::preferred_label(locked.as_deref(), override_model.as_deref())
         {
@@ -3968,30 +3950,6 @@ impl Handler {
             }
         }
         Ok(Some(model))
-    }
-
-    async fn forum_memory_action(
-        &self,
-        typed: &str,
-        content: &str,
-        guild: u64,
-        user: u64,
-    ) -> MemoryAction {
-        if content.is_empty() {
-            return MemoryAction::default();
-        }
-        match self.state.route_memory(typed, guild, user).await {
-            Ok(action) => action,
-            Err(error) => {
-                eprintln!("Memory routing failed: {error}");
-                MemoryAction {
-                    notes: vec![format!(
-                        "Memory tools were unavailable: {error}. No memory action was confirmed."
-                    )],
-                    skip_history: false,
-                }
-            }
-        }
     }
 
     async fn title_untitled_forum(&self, ctx: &Context, message: &Message, ready: &ForumReady) {
@@ -4042,7 +4000,7 @@ impl Handler {
         remember: bool,
         plan_request: PlanRequest,
     ) -> BotResult<()> {
-        let Some(guild) = message.guild_id else {
+        let Some(chat) = message_chat(message) else {
             return Ok(());
         };
         if user_prompt.trim().is_empty() {
@@ -4054,8 +4012,7 @@ impl Handler {
             .await?;
             return Ok(());
         }
-        let member_key = format!("{}:{}", guild.get(), message.author.id.get());
-        let remaining = self.state.cooldown_remaining(&member_key).await;
+        let remaining = self.state.turns.cooldown_remaining(chat).await;
         if remaining > 0 {
             reply(
                 ctx,
@@ -4067,8 +4024,7 @@ impl Handler {
             .await?;
             return Ok(());
         }
-        let lock = self.state.lock_for(&member_key).await;
-        let _member_guard = lock.lock().await;
+        let turn = self.state.turns.enter(chat, false).await;
         let mut quiz = self.quiz_turn(message, user_prompt).await;
         if let Some(saved) = quiz.as_ref().and_then(|turn| turn.context.reply.as_ref()) {
             return deliver_quiz(ctx, message, saved, false).await;
@@ -4105,22 +4061,18 @@ impl Handler {
         };
         let memory_text = prompt_memory_text(phase, &message.content, user_prompt);
         let typing = message.channel_id.start_typing(&ctx.http);
-        let action = self
-            .prompt_memory_action(remember, &memory_text, guild.get(), message.author.id.get())
+        let (turn, action) = self
+            .state
+            .route_memory(turn, remember.then_some(&memory_text))
             .await;
-        if action.skip_history {
+        if action.reload_quiz {
             quiz = self.quiz_turn(message, user_prompt).await;
         }
         let quiz = quiz.as_ref().filter(|_| phase.is_none());
         let prompt_value = Value::String(full_prompt.clone());
         let channel_facts =
-            load_channel_facts(ctx.http.as_ref(), message.channel_id, guild.get()).await;
-        let lock_key = model_lock::guild_key(
-            guild.get(),
-            message.channel_id.get(),
-            message.author.id.get(),
-        );
-        let model = self.state.chat_model_for(&lock_key);
+            load_channel_facts(ctx.http.as_ref(), message.channel_id, chat.guild).await;
+        let model = self.state.chat_model_for(&turn.key);
         let response = self
             .state
             .generate_chat_response(
@@ -4128,9 +4080,9 @@ impl Handler {
                 ChatScope {
                     quiz,
                     questions: &questions,
-                    guild: guild.get(),
-                    user: message.author.id.get(),
-                    channel: message.channel_id.get(),
+                    guild: chat.guild,
+                    user: chat.user,
+                    channel: chat.channel,
                     phase,
                     schedule_mode: schedule::Mode::Manage,
                     allow_image: remember,
@@ -4157,73 +4109,16 @@ impl Handler {
                 return Ok(());
             }
         };
-        let delivery = deliver_generated(
-            &self.state,
-            ctx,
-            message,
-            &generated,
-            message.author.id.get(),
-            false,
-        );
+        let delivery = deliver_generated(&self.state, ctx, message, &generated, chat.user, false);
         let body = self
             .state
-            .remember_delivered_chat(&lock_key, &generated, delivery.await)?;
-        if generated.quiz.is_none() {
-            self.persist_prompt_turn(&action, &full_prompt, &body, guild.get(), message)
+            .remember_delivered_chat(&turn.key, &generated, delivery.await)?;
+        if generated.quiz.is_none() && !action.skip_history {
+            self.state
+                .append_conversation(&turn, &full_prompt, &body)
                 .await;
         }
         Ok(())
-    }
-
-    async fn prompt_memory_action(
-        &self,
-        remember: bool,
-        memory_text: &str,
-        guild: u64,
-        user: u64,
-    ) -> MemoryAction {
-        if !remember {
-            return MemoryAction::default();
-        }
-        match self.state.route_memory(memory_text, guild, user).await {
-            Ok(action) => action,
-            Err(error) => {
-                eprintln!("Memory routing failed: {error}");
-                MemoryAction {
-                    notes: vec![format!(
-                        "Memory tools were unavailable: {error}. No memory action was confirmed."
-                    )],
-                    skip_history: false,
-                }
-            }
-        }
-    }
-
-    async fn persist_prompt_turn(
-        &self,
-        action: &MemoryAction,
-        full_prompt: &str,
-        body: &str,
-        guild: u64,
-        message: &Message,
-    ) {
-        if action.skip_history {
-            return;
-        }
-        if let Err(error) = self
-            .state
-            .memory_mcp
-            .call(
-                "conversation_append",
-                json!({"prompt":full_prompt,"response":body}),
-                guild,
-                message.author.id.get(),
-                Some(message.channel_id.get()),
-            )
-            .await
-        {
-            eprintln!("Could not persist a conversation turn through MCP: {error}");
-        }
     }
 
     async fn is_reply_to_bot(&self, ctx: &Context, message: &Message) -> bool {
@@ -4254,11 +4149,10 @@ impl Handler {
         let Some(count) = parse_report_count(arguments, report.default_count()) else {
             return reply(ctx, message, "Please provide a number between 1 and 100.").await;
         };
-        let Some(guild) = message.guild_id else {
+        let Some(chat) = message_chat(message) else {
             return Ok(());
         };
-        let member_key = format!("{}:{}", guild.get(), message.author.id.get());
-        let remaining = self.state.cooldown_remaining(&member_key).await;
+        let remaining = self.state.turns.cooldown_remaining(chat).await;
         if remaining > 0 {
             return reply(
                 ctx,
@@ -4267,8 +4161,7 @@ impl Handler {
             )
             .await;
         }
-        let lock = self.state.lock_for(&member_key).await;
-        let _member_guard = lock.lock().await;
+        let turn = self.state.turns.enter(chat, false).await;
         let history = message
             .channel_id
             .messages(
@@ -4276,7 +4169,7 @@ impl Handler {
                 GetMessages::new().before(message.id).limit(count),
             )
             .await?;
-        let lines = recent_report_lines(&history, guild.get());
+        let lines = recent_report_lines(&history, chat.guild);
         if lines.is_empty() {
             return reply(ctx, message, "No recent user messages to analyze.").await;
         }
@@ -4297,12 +4190,7 @@ impl Handler {
             ),
         ];
         let typing = message.channel_id.start_typing(&ctx.http);
-        let lock_key = model_lock::guild_key(
-            guild.get(),
-            message.channel_id.get(),
-            message.author.id.get(),
-        );
-        let model = self.state.chat_model_for(&lock_key);
+        let model = self.state.chat_model_for(&turn.key);
         let result = self
             .state
             .complete_text_messages(&messages, None, 90, Some(&model))
@@ -4370,8 +4258,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             .split_once(char::is_whitespace)
             .unwrap_or((remainder, ""));
         let arguments = arguments.trim();
-        let guild = message.guild_id.expect("guild message");
-        let member_key = format!("{}:{}", guild.get(), message.author.id.get());
+        let chat = message_chat(message).expect("guild message");
         match command.to_ascii_lowercase().as_str() {
             "help" => self.help(ctx, message).await,
             "ask" => {
@@ -4379,17 +4266,16 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
                     .await
             }
             "new" => {
-                let lock = self.state.lock_for(&member_key).await;
-                let _guard = lock.lock().await;
+                let turn = self.state.turns.enter(chat, false).await;
                 if let Err(error) = self
                     .state
                     .memory_mcp
                     .call(
                         "conversation_reset",
                         json!({}),
-                        guild.get(),
-                        message.author.id.get(),
-                        Some(message.channel_id.get()),
+                        chat.guild,
+                        chat.user,
+                        Some(chat.channel),
                     )
                     .await
                 {
@@ -4397,12 +4283,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
                     return reply(ctx, message, "I couldn't reset your conversation just now.")
                         .await;
                 }
-                let lock_key = model_lock::guild_key(
-                    guild.get(),
-                    message.channel_id.get(),
-                    message.author.id.get(),
-                );
-                if let Err(error) = self.state.model_locks.clear(&lock_key) {
+                if let Err(error) = self.state.model_locks.clear(&turn.key) {
                     eprintln!("Could not clear the model lock: {error}");
                     return reply(ctx, message, "I couldn't reset your conversation just now.")
                         .await;
@@ -4510,18 +4391,21 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         message: &Message,
         forum_repeat: bool,
     ) -> BotResult<()> {
-        if message.author.bot || message.guild_id.is_none() {
+        let Some(chat) = message_chat(message) else {
+            return Ok(());
+        };
+        if message.author.bot {
             return Ok(());
         }
         if self.try_retouch_export(ctx, message).await? {
             return Ok(());
         }
         if self.state.forum.is_some() {
-            let thread_key = format!("forum:{}", message.channel_id.get());
-            let lock = self.state.lock_for(&thread_key).await;
-            let _thread_guard = lock.lock().await;
-            if self.is_new_forum_thread(ctx, message).await {
-                return self.answer_forum_message(ctx, message, forum_repeat).await;
+            let eligible = self.is_new_forum_thread(ctx, message);
+            if let Some(turn) = self.state.turns.enter_forum_if(chat, eligible).await {
+                return self
+                    .answer_forum_message(ctx, message, forum_repeat, turn)
+                    .await;
             }
         }
         let content = message.content.trim();
@@ -4845,19 +4729,11 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         interaction.defer(&ctx.http).await?;
         let channel = card.channel_id.get();
         let forum = self.is_new_forum_thread(ctx, card).await;
-        let _thread_guard = if forum {
-            Some(
-                self.state
-                    .lock_for(&format!("forum:{channel}"))
-                    .await
-                    .lock_owned()
-                    .await,
-            )
-        } else {
-            None
-        };
-        let lock = self.state.lock_for(&format!("{guild}:{asker}")).await;
-        let _member_guard = lock.lock().await;
+        let guard = self
+            .state
+            .turns
+            .enter(Chat::new(guild.get(), channel, asker), forum)
+            .await;
         let context = match self
             .state
             .load_quiz(guild.get(), asker, channel, card.id.get())
@@ -4878,12 +4754,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             return review_choice_notice(ctx, interaction, "This review has already moved on.")
                 .await;
         };
-        let model_key = if forum {
-            model_lock::forum_key(channel)
-        } else {
-            model_lock::guild_key(guild.get(), channel, asker)
-        };
-        let model = self.state.chat_model_for(&model_key);
+        let model = self.state.chat_model_for(&guard.key);
         let facts = load_channel_facts(ctx.http.as_ref(), card.channel_id, guild.get()).await;
         let result = self
             .state
@@ -4938,7 +4809,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             if let Err(error) = self
                 .state
                 .model_locks
-                .remember(&model_key, &generated.label)
+                .remember(&guard.key, &generated.label)
             {
                 eprintln!("Could not save the review model: {error}");
             }
@@ -5295,12 +5166,14 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         turn: &ChoiceTurn<'_>,
         typing: serenity::all::Typing,
     ) -> BotResult<()> {
-        let member_key = format!("{}:{}", turn.guild, turn.asker);
-        let lock = self.state.lock_for(&member_key).await;
-        let _member_guard = lock.lock().await;
         let reply_to = turn.reply_to;
         let guild = turn.guild;
         let asker = turn.asker;
+        let guard = self
+            .state
+            .turns
+            .enter(Chat::new(guild, reply_to.channel_id.get(), asker), false)
+            .await;
         let follow_up = turn.follow_up;
         let mut chain = collect_reference_chain(ctx, reply_to).await;
         if !chain.is_empty() {
@@ -5319,9 +5192,8 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         let full_prompt = build_chat_prompt(follow_up, &chain, true);
         let prompt_value = Value::String(full_prompt.clone());
         let channel_facts = load_channel_facts(ctx.http.as_ref(), reply_to.channel_id, guild).await;
-        let lock_key = model_lock::guild_key(guild, reply_to.channel_id.get(), asker);
         let model = model_lock::chat_model_label(
-            self.state.model_locks.get(&lock_key).as_deref(),
+            self.state.model_locks.get(&guard.key).as_deref(),
             None,
             &self.state.config.endpoints.default_label(),
         )
@@ -5362,23 +5234,16 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             }
         };
         let body = deliver_generated(&self.state, ctx, reply_to, &generated, asker, false).await?;
-        if let Err(error) = self.state.model_locks.remember(&lock_key, &generated.label) {
-            eprintln!("Could not save the model lock: {error}");
-        }
         if let Err(error) = self
             .state
-            .memory_mcp
-            .call(
-                "conversation_append",
-                json!({"prompt": full_prompt, "response": body}),
-                guild,
-                asker,
-                Some(reply_to.channel_id.get()),
-            )
-            .await
+            .model_locks
+            .remember(&guard.key, &generated.label)
         {
-            eprintln!("Could not persist a conversation turn through MCP: {error}");
+            eprintln!("Could not save the model lock: {error}");
         }
+        self.state
+            .append_conversation(&guard, &full_prompt, &body)
+            .await;
         Ok(())
     }
 
@@ -5394,9 +5259,11 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         let asker = turn.asker;
         let follow_up = turn.follow_up;
         let updated_content = turn.updated_content;
-        let thread_key = format!("forum:{}", bot_message.channel_id.get());
-        let lock = self.state.lock_for(&thread_key).await;
-        let _thread_guard = lock.lock().await;
+        let guard = self
+            .state
+            .turns
+            .enter(Chat::new(guild, bot_message.channel_id.get(), asker), true)
+            .await;
         let thread = match bot_message.channel_id.to_channel(&ctx.http).await? {
             Channel::Guild(thread) => thread,
             _ => {
@@ -5441,9 +5308,8 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         let downloads = download_forum_attachments(&self.state.http, &plan).await;
         let history_messages = forum::history_payloads(&history, &plan, &downloads);
         let channel_facts = resolve_channel_facts(ctx.http.as_ref(), &thread, guild).await;
-        let lock_key = model_lock::forum_key(bot_message.channel_id.get());
         let model = model_lock::chat_model_label(
-            self.state.model_locks.get(&lock_key).as_deref(),
+            self.state.model_locks.get(&guard.key).as_deref(),
             None,
             &self.state.config.endpoints.default_label(),
         )
@@ -5485,7 +5351,11 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             }
         };
         deliver_generated(&self.state, ctx, reply_to, &generated, asker, true).await?;
-        if let Err(error) = self.state.model_locks.remember(&lock_key, &generated.label) {
+        if let Err(error) = self
+            .state
+            .model_locks
+            .remember(&guard.key, &generated.label)
+        {
             eprintln!("Could not save the model lock: {error}");
         }
         Ok(())
@@ -5692,25 +5562,12 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         }
         interaction.defer(&ctx.http).await?;
         let forum = self.is_new_forum_thread(ctx, original).await;
-        let _thread_guard = if forum {
-            Some(
-                self.state
-                    .lock_for(&format!("forum:{channel}"))
-                    .await
-                    .lock_owned()
-                    .await,
-            )
-        } else {
-            None
-        };
-        let lock = self.state.lock_for(&format!("{guild}:{user}")).await;
-        let _member_guard = lock.lock().await;
-        let key = if forum {
-            model_lock::forum_key(channel)
-        } else {
-            model_lock::guild_key(guild, channel, user)
-        };
-        let notice = match self.state.model_locks.remember(&key, model) {
+        let turn = self
+            .state
+            .turns
+            .enter(Chat::new(guild, channel, user), forum)
+            .await;
+        let notice = match self.state.model_locks.remember(&turn.key, model) {
             Ok(()) => format!("The next quiz turn will use {model}."),
             Err(error) => {
                 eprintln!("Could not save the quiz model: {error}");
@@ -5815,8 +5672,8 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             return Ok(());
         }
         // cooldown_remaining records the request. A rejected pick must not start that wait.
-        let member_key = format!("{}:{}", guild_id.get(), asker);
-        let remaining = self.state.cooldown_left(&member_key).await;
+        let chat = Chat::new(guild, question.channel_id.get(), asker);
+        let remaining = self.state.turns.cooldown_left(chat).await;
         if remaining > 0 {
             return respond(
                 ctx,
@@ -6271,8 +6128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retouch_cache: retouch_zip::Cache::default(),
         http,
         memory_mcp,
-        member_locks: Mutex::new(HashMap::new()),
-        last_request: Mutex::new(HashMap::new()),
+        turns: Turns::default(),
         bot_id: AtomicU64::new(0),
         forum,
         forum_channel_cache: Mutex::new(HashMap::new()),
@@ -7187,24 +7043,6 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_rounds_up_a_partial_second() {
-        let now = Instant::now();
-        assert_eq!(cooldown_left_since(now, now), COOLDOWN_SECONDS);
-        assert_eq!(
-            cooldown_left_since(now - Duration::from_secs(COOLDOWN_SECONDS), now),
-            0
-        );
-        assert_eq!(
-            cooldown_left_since(now - Duration::from_secs(COOLDOWN_SECONDS - 1), now),
-            1
-        );
-        assert_eq!(
-            cooldown_left_since(now - Duration::from_millis(7_500), now),
-            1
-        );
-    }
-
-    #[test]
     fn model_menu_keeps_forum_labels_and_discord_select_limits() {
         let id = model_pick_id(u64::MAX, u64::MAX);
         assert!(id.chars().count() <= 100);
@@ -7401,6 +7239,24 @@ mod tests {
         serve_recorded_responses(responses).await.0
     }
 
+    async fn read_model_request(socket: &mut tokio::net::TcpStream) -> Option<Value> {
+        let request = read_http_request(socket).await;
+        let end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")?;
+        serde_json::from_slice(&request[end + 4..]).ok()
+    }
+
+    async fn send_model_response(socket: &mut tokio::net::TcpStream, status: u16, body: &str) {
+        let reason = if status == 200 { "OK" } else { "Error" };
+        let header = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(body.as_bytes()).await;
+    }
+
     async fn serve_recorded_responses(
         responses: Vec<(u16, String)>,
     ) -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
@@ -7410,24 +7266,13 @@ mod tests {
         tokio::spawn(async move {
             let mut responses = responses.into_iter();
             while let Ok((mut socket, _)) = listener.accept().await {
-                let request = read_http_request(&mut socket).await;
-                if let Some(header_end) =
-                    request.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    if let Ok(body) = serde_json::from_slice(&request[header_end + 4..]) {
-                        let _ = sent.send(body);
-                    }
+                if let Some(body) = read_model_request(&mut socket).await {
+                    let _ = sent.send(body);
                 }
                 let (status, body) = responses
                     .next()
                     .unwrap_or((500, "no scripted response".to_owned()));
-                let reason = if status == 200 { "OK" } else { "Error" };
-                let header = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(header.as_bytes()).await;
-                let _ = socket.write_all(body.as_bytes()).await;
+                send_model_response(&mut socket, status, &body).await;
             }
         });
         (format!("http://{address}/v1"), received)
@@ -7471,8 +7316,7 @@ mod tests {
             retouch_cache: retouch_zip::Cache::new(
                 dir.join(format!("knowsphere-main-{pid}-{id}-retouches")),
             ),
-            member_locks: Mutex::new(HashMap::new()),
-            last_request: Mutex::new(HashMap::new()),
+            turns: Turns::default(),
             bot_id: AtomicU64::new(42),
             forum: None,
             forum_channel_cache: Mutex::new(HashMap::new()),
@@ -7785,15 +7629,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn member_cooldown_and_model_attempts_stay_local() {
+    async fn model_attempts_stay_local() {
         let (state, _files) = test_state("http://127.0.0.1:9/v1").await;
-        assert_eq!(state.cooldown_remaining("1:2").await, 0);
-        assert!(state.cooldown_remaining("1:2").await > 0);
-        assert!(state.cooldown_left("1:2").await > 0);
-        assert_eq!(state.cooldown_left("9:9").await, 0);
-        let first = state.lock_for("1:2").await;
-        let second = state.lock_for("1:2").await;
-        assert!(Arc::ptr_eq(&first, &second));
         let attempts = state.attempts_for(None);
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].model, "demo");
@@ -8896,6 +8733,135 @@ Can you show me the answer key?",
     }
 
     #[tokio::test]
+    async fn simultaneous_model_requests_keep_replies_in_their_own_channels() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (mut state, _files) = test_state(&url).await;
+        state.config.endpoints =
+            endpoints::set_for_test_endpoints(&[("local", &url, &["default", "alternate"])]);
+        state
+            .model_locks
+            .remember("1:11:2", "local/alternate")
+            .unwrap();
+        let model = async {
+            // Both memory routers, then both chat requests, must arrive before either gets a reply.
+            for routing in [true, false] {
+                let mut waiting = Vec::new();
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let request = read_model_request(&mut socket).await.unwrap();
+                    let last = request["messages"].as_array().unwrap().last().unwrap();
+                    let prompt = last["content"].as_str().unwrap();
+                    let model = request["model"].as_str().unwrap();
+                    if routing {
+                        assert_eq!(model, "default");
+                    }
+                    waiting.push((socket, text_payload(&format!("{model} answered {prompt}"))));
+                }
+                for (mut socket, response) in waiting.into_iter().rev() {
+                    send_model_response(&mut socket, 200, &response).await;
+                }
+            }
+        };
+        let ask = |channel, prompt: &'static str| {
+            let state = &state;
+            async move {
+                let mut message = sample_message("member", prompt, channel + 100);
+                message.guild_id = Some(serenity::all::GuildId::new(1));
+                message.channel_id = ChannelId::new(channel);
+                message.author.id = UserId::new(2);
+                let chat = message_chat(&message).unwrap();
+                assert_eq!(state.turns.cooldown_remaining(chat).await, 0);
+                let turn = state.turns.enter(chat, false).await;
+                let (turn, action) = state.route_memory(turn, Some(prompt)).await;
+                let scope = ChatScope {
+                    channel,
+                    ..member_scope(true)
+                };
+                let label = state.chat_model_for(&turn.key);
+                let reply = state
+                    .generate_chat_response(
+                        &json!(prompt),
+                        scope,
+                        &action,
+                        None,
+                        Some(&label),
+                        &facts(),
+                    )
+                    .await
+                    .unwrap();
+                state.append_conversation(&turn, prompt, &reply.text).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(ask(10, "alpha"), ask(11, "beta"), model)
+        })
+        .await
+        .expect("the two chats did not reach the model concurrently");
+        for (channel, prompt, answer) in [
+            (10, "alpha", "default answered alpha"),
+            (11, "beta", "alternate answered beta"),
+        ] {
+            let context = state
+                .memory_mcp
+                .call("memory_context", json!({}), 1, 2, Some(channel))
+                .await
+                .unwrap();
+            let history = context["history"].as_array().unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0]["content"], prompt);
+            assert_eq!(history[1]["content"], answer);
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_changes_cover_pending_writes_in_other_channels() {
+        for tool in ["memory_forget", "memory_off", "memory_on"] {
+            let (state, _files) = test_state("http://127.0.0.1:9/v1").await;
+            if tool == "memory_on" {
+                state
+                    .memory_mcp
+                    .call("memory_off", json!({}), 1, 2, None)
+                    .await
+                    .unwrap();
+            }
+            let active = state.turns.enter(Chat::new(1, 10, 2), false).await;
+            let change = state.turns.enter(Chat::new(1, 11, 2), true).await;
+            let calls = [json!({"function":{"name":tool,"arguments":"{}"}})];
+            let routed = state.apply_memory_calls(change, &calls);
+            tokio::pin!(routed);
+            // Start the change before the older reply is saved, then let that reply finish.
+            tokio::select! {
+                biased;
+                _ = &mut routed => panic!("{tool} ran before the pending turn finished"),
+                _ = std::future::ready(()) => {}
+            }
+            let _unrelated = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(
+                    state.turns.enter(Chat::new(1, 10, 3), false),
+                    state.turns.enter(Chat::new(9, 12, 2), false),
+                )
+            })
+            .await
+            .expect("memory changes must stay local to one server member");
+            state.append_conversation(&active, "early", "late").await;
+            drop(active);
+            let (_turn, action) = tokio::time::timeout(Duration::from_secs(1), routed)
+                .await
+                .unwrap();
+            assert_eq!(action.skip_history, tool != "memory_on");
+            assert!(action.reload_quiz);
+            let context = state
+                .memory_mcp
+                .call("memory_context", json!({}), 1, 2, Some(10))
+                .await
+                .unwrap();
+            assert_eq!(context["enabled"], tool != "memory_off");
+            assert_eq!(context["history"], json!([]));
+        }
+    }
+
+    #[tokio::test]
     async fn chat_response_uses_memory_and_a_thread_title_falls_back() {
         let memory_calls = [
             ("1", "not_a_memory_tool", "{}"),
@@ -8949,7 +8915,7 @@ Can you show me the answer key?",
         };
         let action = MemoryAction {
             notes: vec!["No memory action".to_owned()],
-            skip_history: false,
+            ..MemoryAction::default()
         };
         let history = [json!({"role":"user","content":"earlier question"})];
         let reply = state
@@ -8989,7 +8955,8 @@ Can you show me the answer key?",
             .unwrap();
         assert_eq!(reply.text, "Still here");
         assert_eq!(reply.label, "local/demo");
-        let routed = state.route_memory("please forget me", 1, 2).await.unwrap();
+        let turn = state.turns.enter(Chat::new(1, 3, 2), false).await;
+        let (_turn, routed) = state.route_memory(turn, Some("please forget me")).await;
         let notes = routed.notes.join("\n");
         assert!(notes.contains("unsupported memory tool"));
         assert!(notes.contains("invalid tool arguments"));

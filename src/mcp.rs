@@ -3,15 +3,20 @@
 use crate::storage::{parse_memory_changes, ConversationStore, MemoryStore};
 use crate::{quiz, skills};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
+const MAX_CONCURRENT_SKILLS: usize = 4;
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const PUBLIC_TOOLS: &[&str] = &[
     "memory_update",
     "memory_status",
@@ -266,11 +271,12 @@ fn tool_result(result: Result<Value, String>) -> Value {
     }
 }
 
-async fn handle_rpc(
+fn dispatch_rpc(
     server: &mut MemoryServer,
     skill_client: &reqwest::Client,
-    initialized: &mut bool,
-    request: &Value,
+    initialized: bool,
+    request: Value,
+    skills: &mut JoinSet<Value>,
 ) -> Option<Value> {
     let id = request.get("id")?.clone();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -279,15 +285,24 @@ async fn handle_rpc(
             json!({"protocolVersion":PROTOCOL_VERSION,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"knowsphere-tools","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" if *initialized => json!({"tools":tools_list()}),
-        "tools/call" if *initialized => {
-            let params = request.get("params").unwrap_or(&Value::Null);
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let arguments = params.get("arguments").unwrap_or(&Value::Null);
+        "tools/list" if initialized => json!({"tools":tools_list()}),
+        "tools/call" if initialized => {
+            let params = &request["params"];
+            let name = params["name"].as_str().unwrap_or("");
             if MEMORY_TOOLS.contains(&name) {
-                tool_result(server.call(name, arguments))
+                // Only this loop owns the stores. Mutations run in wire order.
+                tool_result(server.call(name, &params["arguments"]))
+            } else if skills.len() >= MAX_CONCURRENT_SKILLS {
+                tool_result(Err("Too many active chat tools. Please try again.".into()))
             } else {
-                tool_result(skills::call(skill_client, name, arguments).await)
+                let client = skill_client.clone();
+                let name = name.to_owned();
+                skills.spawn(async move {
+                    let result =
+                        skills::call(&client, &name, &request["params"]["arguments"]).await;
+                    rpc_response(id, tool_result(result))
+                });
+                return None;
             }
         }
         _ => {
@@ -302,9 +317,14 @@ async fn handle_rpc(
 }
 
 pub async fn serve(conversation_path: PathBuf, memory_path: PathBuf) -> io::Result<()> {
+    let skill_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(io::Error::other)?;
     serve_io(
         conversation_path,
         memory_path,
+        skill_client,
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
     )
@@ -314,6 +334,7 @@ pub async fn serve(conversation_path: PathBuf, memory_path: PathBuf) -> io::Resu
 async fn serve_io<R, W>(
     conversation_path: PathBuf,
     memory_path: PathBuf,
+    skill_client: reqwest::Client,
     stdin: BufReader<R>,
     mut stdout: W,
 ) -> io::Result<()>
@@ -322,37 +343,58 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut server = MemoryServer::new(conversation_path, memory_path);
-    let skill_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(io::Error::other)?;
     let mut stdin = stdin.lines();
     let mut initialized = false;
-    while let Some(line) = stdin.next_line().await? {
-        let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => {
-                if request.get("method").and_then(Value::as_str)
-                    == Some("notifications/initialized")
-                {
-                    initialized = true;
-                    None
-                } else {
-                    handle_rpc(&mut server, &skill_client, &mut initialized, &request).await
+    let mut skills = JoinSet::new();
+    let mut eof = false;
+    loop {
+        let response = tokio::select! {
+            line = stdin.next_line(), if !eof => {
+                let Some(line) = line? else {
+                    eof = true;
+                    continue;
+                };
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(request) if request["method"] == "notifications/initialized" => {
+                        initialized = true;
+                        None
+                    }
+                    Ok(request) => dispatch_rpc(&mut server, &skill_client, initialized, request, &mut skills),
+                    Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
                 }
             }
-            Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
+            Some(result) = skills.join_next(), if !skills.is_empty() => {
+                match result {
+                    Ok(response) => Some(response),
+                    Err(error) => {
+                        eprintln!("MCP skill task failed: {error}");
+                        None
+                    }
+                }
+            }
+            else => break,
         };
         if let Some(response) = response {
-            stdout.write_all(response.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+            write_rpc(&mut stdout, &response).await?;
         }
     }
     Ok(())
 }
 
+async fn write_rpc(output: &mut (impl AsyncWrite + Unpin), value: &Value) -> io::Result<()> {
+    output.write_all(value.to_string().as_bytes()).await?;
+    output.write_all(b"\n").await?;
+    output.flush().await
+}
+
 type McpWrite = Box<dyn AsyncWrite + Unpin + Send>;
 type McpRead = Box<dyn AsyncRead + Unpin + Send>;
+type RpcReply = oneshot::Sender<Result<Value, String>>;
+
+struct ToolCall {
+    params: Value,
+    reply: RpcReply,
+}
 
 struct Transport {
     _child: Option<Child>,
@@ -363,15 +405,9 @@ struct Transport {
 
 impl Transport {
     async fn send(&mut self, value: &Value) -> Result<(), String> {
-        self.stdin
-            .write_all(value.to_string().as_bytes())
+        write_rpc(&mut self.stdin, value)
             .await
-            .map_err(|e| e.to_string())?;
-        self.stdin
-            .write_all(b"\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        self.stdin.flush().await.map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -380,7 +416,7 @@ impl Transport {
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         let mut line = String::new();
-        let bytes = tokio::time::timeout(Duration::from_secs(30), self.stdout.read_line(&mut line))
+        let bytes = tokio::time::timeout(RPC_TIMEOUT, self.stdout.read_line(&mut line))
             .await
             .map_err(|_| "MCP server timed out".to_owned())?
             .map_err(|e| e.to_string())?;
@@ -391,18 +427,65 @@ impl Transport {
         if value.get("id").and_then(Value::as_u64) != Some(id) {
             return Err("Memory MCP response ID mismatch".into());
         }
-        if let Some(error) = value.get("error") {
-            return Err(error.to_string());
+        rpc_result(value)
+    }
+
+    async fn run(mut self, mut calls: mpsc::Receiver<ToolCall>) -> io::Result<()> {
+        let pending = Mutex::new(HashMap::<u64, RpcReply>::new());
+        // A large request and a large reply can fill both pipes at the same time.
+        // Drain stdout even while writing, independently of any caller's cancellation.
+        let write = async {
+            while let Some(ToolCall { params, reply }) = calls.recv().await {
+                if reply.is_closed() {
+                    continue;
+                }
+                self.next_id += 1;
+                let id = self.next_id;
+                {
+                    let mut pending = pending.lock().await;
+                    pending.retain(|_, sender| !sender.is_closed());
+                    pending.insert(id, reply);
+                }
+                let request =
+                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params});
+                tokio::time::timeout(RPC_TIMEOUT, write_rpc(&mut self.stdin, &request)).await??;
+            }
+            Ok(())
+        };
+        let read = async {
+            let mut lines = self.stdout.lines();
+            while let Some(line) = lines.next_line().await? {
+                let value: Value = serde_json::from_str(&line)?;
+                let id = value["id"]
+                    .as_u64()
+                    .ok_or_else(|| io::Error::other("Missing MCP response ID"))?;
+                // A cancelled or timed-out request can still receive a late reply.
+                if let Some(reply) = pending.lock().await.remove(&id) {
+                    let _ = reply.send(rpc_result(value));
+                }
+            }
+            Err(io::Error::other("Memory MCP server closed its output"))
+        };
+        tokio::select! {
+            result = write => result,
+            result = read => result,
         }
-        value
-            .get("result")
-            .cloned()
-            .ok_or("Memory MCP response missing result".into())
     }
 }
 
+fn rpc_result(mut value: Value) -> Result<Value, String> {
+    if let Some(error) = value.get("error") {
+        return Err(error.to_string());
+    }
+    value
+        .get_mut("result")
+        .map(Value::take)
+        .ok_or("Memory MCP response missing result".into())
+}
+
 pub struct MemoryMcp {
-    transport: Mutex<Transport>,
+    calls: mpsc::Sender<ToolCall>,
+    skill_slots: Arc<Semaphore>,
     model_tools: Vec<Value>,
     chat_tools: Vec<Value>,
 }
@@ -525,12 +608,22 @@ impl MemoryMcp {
         conversation_path: PathBuf,
         memory_path: PathBuf,
     ) -> Result<Self, String> {
-        let (client, server) = tokio::io::duplex(1024 * 1024);
+        Self::connect_with_client(conversation_path, memory_path, reqwest::Client::new()).await
+    }
+
+    #[cfg(test)]
+    async fn connect_with_client(
+        conversation_path: PathBuf,
+        memory_path: PathBuf,
+        skill_client: reqwest::Client,
+    ) -> Result<Self, String> {
+        let (client, server) = tokio::io::duplex(16 * 1024);
         let (server_read, server_write) = tokio::io::split(server);
         tokio::spawn(async move {
             let _ = serve_io(
                 conversation_path,
                 memory_path,
+                skill_client,
                 BufReader::new(server_read),
                 server_write,
             )
@@ -570,8 +663,15 @@ impl MemoryMcp {
             .ok_or("Memory MCP tools/list returned no tools")?;
         let model_tools = model_tools_from_available(available, PUBLIC_TOOLS, true)?;
         let chat_tools = chat_tools_from_available(available)?;
+        let (calls, receiver) = mpsc::channel(MAX_CONCURRENT_SKILLS + 1);
+        tokio::spawn(async move {
+            if let Err(error) = transport.run(receiver).await {
+                eprintln!("Memory MCP transport failed: {error}");
+            }
+        });
         Ok(Self {
-            transport: Mutex::new(transport),
+            calls,
+            skill_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SKILLS)),
             model_tools,
             chat_tools,
         })
@@ -594,7 +694,7 @@ impl MemoryMcp {
         channel: Option<u64>,
     ) -> Result<Value, String> {
         let arguments = scoped_arguments(arguments, guild, user, channel)?;
-        self.call_tool(name, arguments).await
+        Self::call_tool(&self.calls, name, arguments).await
     }
 
     pub async fn call_chat_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
@@ -608,16 +708,41 @@ impl MemoryMcp {
         if !arguments.is_object() {
             return Err("MCP tool arguments must be an object".into());
         }
-        self.call_tool(name, arguments).await
+        let slot = Arc::clone(&self.skill_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| "MCP is unavailable")?;
+        // Dropping a Discord request does not cancel work already sent to the child.
+        // Keep its slot until the child replies or the RPC times out.
+        let calls = self.calls.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            let _slot = slot;
+            Self::call_tool(&calls, &name, arguments).await
+        })
+        .await
+        .map_err(|_| "MCP chat tool failed")?
     }
 
-    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
-        let result = self
-            .transport
-            .lock()
-            .await
-            .request("tools/call", json!({"name":name,"arguments":arguments}))
-            .await?;
+    async fn call_tool(
+        calls: &mpsc::Sender<ToolCall>,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
+        let (reply, response) = oneshot::channel();
+        let call = ToolCall {
+            params: json!({"name":name,"arguments":arguments}),
+            reply,
+        };
+        let mut result = tokio::time::timeout(RPC_TIMEOUT, async {
+            calls
+                .send(call)
+                .await
+                .map_err(|_| "Memory MCP server closed")?;
+            response.await.map_err(|_| "Memory MCP server closed")?
+        })
+        .await
+        .map_err(|_| "MCP server timed out")??;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
             let message = result
                 .get("content")
@@ -629,8 +754,8 @@ impl MemoryMcp {
             return Err(message.to_owned());
         }
         result
-            .get("structuredContent")
-            .cloned()
+            .get_mut("structuredContent")
+            .map(Value::take)
             .ok_or("Memory MCP result missing structuredContent".into())
     }
 }
@@ -638,6 +763,19 @@ impl MemoryMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn handle_rpc(
+        server: &mut MemoryServer,
+        skill_client: &reqwest::Client,
+        initialized: bool,
+        request: Value,
+    ) -> Option<Value> {
+        let mut skills = JoinSet::new();
+        match dispatch_rpc(server, skill_client, initialized, request, &mut skills) {
+            Some(response) => Some(response),
+            None => skills.join_next().await.map(Result::unwrap),
+        }
+    }
 
     #[test]
     fn chat_tools_follow_mcp_catalog_without_exposing_memory() {
@@ -859,8 +997,8 @@ mod tests {
         let init = handle_rpc(
             &mut server,
             &skill_client,
-            &mut initialized,
-            &json!({"id":1,"method":"initialize"}),
+            initialized,
+            json!({"id":1,"method":"initialize"}),
         )
         .await
         .unwrap();
@@ -869,8 +1007,8 @@ mod tests {
         let tools = handle_rpc(
             &mut server,
             &skill_client,
-            &mut initialized,
-            &json!({"id":2,"method":"tools/list"}),
+            initialized,
+            json!({"id":2,"method":"tools/list"}),
         )
         .await
         .unwrap();
@@ -893,8 +1031,8 @@ mod tests {
         let time = handle_rpc(
             &mut server,
             &skill_client,
-            &mut initialized,
-            &json!({"id":5,"method":"tools/call","params":{"name":"current_time","arguments":{}}}),
+            initialized,
+            json!({"id":5,"method":"tools/call","params":{"name":"current_time","arguments":{}}}),
         )
         .await
         .unwrap();
@@ -903,15 +1041,15 @@ mod tests {
         let invalid_lookup = handle_rpc(
             &mut server,
             &skill_client,
-            &mut initialized,
-            &json!({"id":6,"method":"tools/call","params":{"name":"define_word","arguments":{"word":"bad/word"}}}),
+            initialized,
+            json!({"id":6,"method":"tools/call","params":{"name":"define_word","arguments":{"word":"bad/word"}}}),
         )
         .await
         .unwrap();
         assert_eq!(invalid_lookup["result"]["isError"], true);
-        let bad_quote = handle_rpc(&mut server, &skill_client, &mut initialized, &json!({"id":4,"method":"tools/call","params":{"name":"quote","arguments":{"kind":"unknown"}}})).await.unwrap();
+        let bad_quote = handle_rpc(&mut server, &skill_client, initialized, json!({"id":4,"method":"tools/call","params":{"name":"quote","arguments":{"kind":"unknown"}}})).await.unwrap();
         assert_eq!(bad_quote["result"]["isError"], true);
-        let update = handle_rpc(&mut server, &skill_client, &mut initialized, &json!({"id":3,"method":"tools/call","params":{"name":"memory_update","arguments":{"guild_id":1,"user_id":2,"changes":[{"field":"nickname","action":"set","value":"Momo"}]}}})).await.unwrap();
+        let update = handle_rpc(&mut server, &skill_client, initialized, json!({"id":3,"method":"tools/call","params":{"name":"memory_update","arguments":{"guild_id":1,"user_id":2,"changes":[{"field":"nickname","action":"set","value":"Momo"}]}}})).await.unwrap();
         assert_eq!(update["result"]["structuredContent"]["saved"], true);
         let own = server
             .call("memory_status", &json!({"guild_id":1,"user_id":2}))
@@ -1181,6 +1319,102 @@ mod tests {
         let _ = std::fs::remove_file(memory_path);
     }
 
+    async fn lookup_client(label: &str) -> (MemoryMcp, tokio::net::TcpListener) {
+        let (history, memory) = temp_pair(label);
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", proxy.local_addr().unwrap());
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(url).unwrap())
+            .build()
+            .unwrap();
+        let client = MemoryMcp::connect_with_client(history, memory, http)
+            .await
+            .unwrap();
+        (client, proxy)
+    }
+
+    #[tokio::test]
+    async fn a_pending_lookup_does_not_block_another_chats_memory_or_tools() {
+        let (client, proxy) = lookup_client("parallel").await;
+        let slow = client.call_chat_tool("quote", json!({}));
+        let other = async {
+            // Keep the proxy handshake open until a different chat has its results.
+            let (held, _) = proxy.accept().await.unwrap();
+            let context = client
+                .call("memory_context", json!({}), 7, 8, Some(9))
+                .await
+                .unwrap();
+            assert_eq!(context["history"], json!([]));
+            let answer = client
+                .call_chat_tool("calculate", json!({"expression":"3*7"}))
+                .await
+                .unwrap();
+            assert_eq!(answer["result"], 21.0);
+            drop(held);
+        };
+        let (quote, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(slow, other) })
+                .await
+                .expect("the unrelated chat waited for the blocked quote service");
+        assert!(quote.unwrap_err().contains("Quote service"));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_lookup_does_not_cost_another_chat_its_result() {
+        let (client, proxy) = lookup_client("cancelled").await;
+        let client = Arc::new(client);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut held = Vec::new();
+            let mut lookups = JoinSet::new();
+            for _ in 0..MAX_CONCURRENT_SKILLS {
+                let client = client.clone();
+                lookups.spawn(async move { client.call_chat_tool("quote", json!({})).await });
+                held.push(proxy.accept().await.unwrap().0);
+            }
+            lookups.shutdown().await;
+            // The callers are gone, but their lookups are still active in the child.
+            let next = client.call_chat_tool("calculate", json!({"expression":"7+5"}));
+            tokio::pin!(next);
+            let status = client.call("memory_status", json!({}), 1, 2, None);
+            tokio::select! {
+                biased;
+                result = &mut next => panic!("a full pool should queue new lookups: {result:?}"),
+                result = status => assert_eq!(result.unwrap()["enabled"], true),
+            }
+            drop(held);
+            assert_eq!(next.await.unwrap()["result"], 12.0);
+        })
+        .await
+        .expect("cancelled lookups blocked further work");
+    }
+
+    #[tokio::test]
+    async fn concurrent_exports_larger_than_the_pipe_keep_their_payloads() {
+        let (history, memory) = temp_pair("exports");
+        let client = Arc::new(MemoryMcp::connect_for_test(history, memory).await.unwrap());
+        let mut batch = JoinSet::new();
+        for channel in 0..MAX_CONCURRENT_SKILLS * 2 {
+            let client = Arc::clone(&client);
+            batch.spawn(async move {
+                let body = format!("channel {channel}\n{}\n", "x".repeat(64 * 1024));
+                let filename = format!("report-{channel}.md");
+                let mut result = client
+                    .call_chat_tool(
+                        "export_file",
+                        json!({"filename":filename,"parts":[{"kind":"markdown","body":body}]}),
+                    )
+                    .await
+                    .unwrap();
+                let (name, bytes) = crate::export::detach_file(&mut result).unwrap().unwrap();
+                assert_eq!(name, filename);
+                assert!(bytes == body.as_bytes());
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(5), batch.join_all())
+            .await
+            .expect("simultaneous large requests and replies blocked each other");
+    }
+
     #[tokio::test]
     async fn rpc_reports_parse_errors_and_uninitialized_calls() {
         let (conversation_path, memory_path) = temp_pair("rpc");
@@ -1190,6 +1424,7 @@ mod tests {
             let _ = serve_io(
                 conversation_path,
                 memory_path,
+                reqwest::Client::new(),
                 BufReader::new(server_read),
                 server_write,
             )

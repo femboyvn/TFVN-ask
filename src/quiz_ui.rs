@@ -1,7 +1,7 @@
 use crate::{
     component_user_id, endpoints, ephemeral_notice, finish_send, load_channel_facts,
-    modal_input_text, modal_user_id, model_lock, quiz, respond, schedule, split_discord_message,
-    visible_reply, BotResult, ChatScope, Handler, State,
+    modal_input_text, modal_user_id, quiz, respond, schedule, split_discord_message, visible_reply,
+    BotResult, Chat, ChatScope, Handler, State,
 };
 use serenity::all::{
     ButtonStyle, ChannelId, ComponentInteraction, ComponentInteractionDataKind, Context, GuildId,
@@ -526,19 +526,11 @@ impl Handler {
         let guild = owner.guild.get();
         let user = owner.user;
         let forum = self.is_new_forum_thread(ctx, message).await;
-        let _thread_guard = if forum {
-            Some(
-                self.state
-                    .lock_for(&format!("forum:{channel}"))
-                    .await
-                    .lock_owned()
-                    .await,
-            )
-        } else {
-            None
-        };
-        let lock = self.state.lock_for(&format!("{guild}:{user}")).await;
-        let _member_guard = lock.lock().await;
+        let guard = self
+            .state
+            .turns
+            .enter(Chat::new(guild, channel, user), forum)
+            .await;
         let context = owner
             .load(&self.state, interaction)
             .await
@@ -577,12 +569,7 @@ impl Handler {
             allow_image: false,
             retouch_attachments: Default::default(),
         };
-        let key = if forum {
-            model_lock::forum_key(channel)
-        } else {
-            model_lock::guild_key(guild, channel, user)
-        };
-        let model = self.state.chat_model_for(&key);
+        let model = self.state.chat_model_for(&guard.key);
         if grading_requested || submission.complete() {
             let facts = load_channel_facts(ctx.http.as_ref(), owner.channel, guild).await;
             let attempts = self.state.attempts_for(Some(&model));
@@ -601,7 +588,7 @@ impl Handler {
                 .commit_quiz(scope, &turn, change, label)
                 .await
                 .map_err(save_error)?;
-            if let Err(error) = self.state.model_locks.remember(&key, &reply.label) {
+            if let Err(error) = self.state.model_locks.remember(&guard.key, &reply.label) {
                 eprintln!("Could not save the quiz model: {error}");
             }
             return Ok(Update::Grade(reply));

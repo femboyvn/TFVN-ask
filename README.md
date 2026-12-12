@@ -81,7 +81,9 @@ These also start a chat:
 - A reply to one of the bot's messages.
 - A message that starts with a wake name, optionally after `hey`, `hi`, `hello`, `yo`, `ê`, `này`, or `alo`. Matching ignores case. `TransGPT, what should I wear?` works. `I called TransGPT yesterday` does not.
 
-Each member can send a request every 8 seconds. Long answers are split into messages of at most 1900 characters. The bot replies without pinging the member. The first part of an answer has a 🔄 reaction and a Change model button. The member who asked can add that reaction once. The next try is the 🔄 on the new answer. Change model sends a menu; picking a model posts a new answer with that model.
+You can ask in another channel or forum thread while KnownSphere is still answering you. The 8-second cooldown applies separately to each member in each channel or thread. In a text channel, KnownSphere handles your requests in order while other members can chat at the same time. Everyone in a forum thread shares one conversation, so the bot answers comments in order.
+
+Long answers are split into messages of at most 1900 characters. The bot replies without pinging the member. The first part of an answer has a 🔄 reaction and a Change model button. The member who asked can add that reaction once. The next try is the 🔄 on the new answer. Change model sends a menu; picking a model posts a new answer with that model.
 
 `summarize`, `actions`, and `decisions` read earlier messages in the channel. They cite Discord message links and skip bot messages.
 

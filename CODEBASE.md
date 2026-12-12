@@ -11,14 +11,17 @@ Discord gateway
       |
       v
 knowsphere                 OpenAI-compatible POST /chat/completions
-(serenity event loop) ---- read-only HTTPS tools (weather, quotes, dictionary, Wikipedia)
+(serenity event loop) ---- web search and research
       |
       | stdio JSON-RPC, child is `knowsphere --memory-mcp`
       v
 MemoryServer  --->  conversations JSON + memories JSON
+              --->  read-only tools (weather, quotes, dictionary, Wikipedia, charts)
 ```
 
 `MemoryMcp::connect` in `src/mcp.rs` spawns `std::env::current_exe()` with `--memory-mcp`, performs `initialize`, sends `notifications/initialized`, and caches `tools/list`. Protocol version is `2025-11-25`. The child is killed when the parent drops it. The parent's `reqwest::Client` is for the chat API. The child builds its own client for skill tools.
+
+After initialization the client writes requests and reads replies independently, matching them by JSON-RPC ID. The child runs up to four read-only tools concurrently across chats. Additional calls wait in the parent. Memory and quiz operations run in request order in the child and stay available while the tools are busy.
 
 If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelType::Forum`, ensures model tags exist, and keeps a `ForumRuntime` on `State`. A bad forum id or a non-forum channel aborts the process.
 
@@ -27,6 +30,7 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | File | Role |
 | --- | --- |
 | `src/main.rs` | Config, prompts, Discord handler, chat and report orchestration, message splitting |
+| `src/turns.rs` | Conversation ordering, cooldowns and coordination of member-wide memory changes |
 | `src/forum.rs` | Forum tags, eligibility, shared thread context, title cleanup, activation file |
 | `src/mcp.rs` | MCP server and client, tool catalog, scope injection |
 | `src/storage.rs` | Conversation and memory JSON stores, preference validation |
@@ -74,7 +78,9 @@ Commands in `handle_command`:
 
 `!knowsphere` is the default prefix. Default wake names are `KnownSphere` and `TransGPT` (at most 12 names, each 2–32 letters, numbers, spaces, hyphens, or underscores).
 
-Normal chat holds a mutex keyed by `{guild}:{user}` so one member's turns cannot interleave. Forum turns hold the thread lock instead, then share the same per-member cooldown of 8 seconds.
+Separate conversations run concurrently. Ordinary guild chat, reports, plans, quizzes and resets use the conversation key `{guild}:{channel}:{user}`. An eligible forum thread shares the key `forum:{thread}` across members. The bot holds that conversation's lock through delivery and any history write. The 8-second request cooldown uses the guild, channel and member in both cases. A request in a different channel or thread has its own cooldown.
+
+Preferences and opt-out still apply across each member's channels in the guild. A batch containing `memory_forget`, `memory_off` or `memory_on` waits for active turns for that member in the guild to finish their writes. The turn then reloads quiz state and continues. This prevents an older reply from restoring erased history or saving a turn that ran while memory was off.
 
 ## Chat pipeline
 
@@ -92,9 +98,9 @@ Normal chat holds a mutex keyed by `{guild}:{user}` so one member's turns cannot
 
 The Discord reply ends with `provider/model` for the attempt that answered, for example `openai/gpt-4o-mini`. That label is not stored in conversation history. The first successful answer stores it in `.knownsphere_model_locks.json`. A guild chat uses `{guild}:{channel}:{user}`. A forum post uses `forum:{thread}`. Later messages in that chat reuse the pair. `new` clears the guild key. A failed model call does not write the file. The first Discord chunk replies to the member without pinging them and gets a 🔄 reaction and a Change model button. Later chunks are plain messages. A failed chat or report reply still includes Change model. Chunks are at most 1900 characters, split on a newline or space when one sits in the second half of the window. The first chunk also carries any chart images and export files. Export bytes are removed from the tool result before the model sees it, and conversation history stores the caption.
 
-The member who sent the original message can add that 🔄 reaction once. The bot removes its reaction from that answer and posts a new one with its own 🔄. Another try uses the new answer's reaction. The bot's own reaction does not count, and the reaction only works on a message the bot itself marked. If the retry does not post a new answer, the same 🔄 is put back. Cooldown and the per-member lock still apply. In a forum thread the retry skips the one-answer guard and posts another reply. Help and cooldown replies do not get the reaction. A failed chat or report reply does, together with Change model. The bot needs the **Add Reactions** permission.
+The member who sent the original message can add that 🔄 reaction once. The bot removes its reaction from that answer and posts a new one with its own 🔄. Another try uses the new answer's reaction. The bot's own reaction does not count, and the reaction only works on a message the bot itself marked. If the retry does not post a new answer, the same 🔄 is put back. The cooldown and conversation lock still apply. In a forum thread the retry skips the one-answer guard and posts another reply. Help and cooldown replies do not get the reaction. A failed chat or report reply does, together with Change model. The bot needs the **Add Reactions** permission.
 
-The same member can press Change model. The bot then sends "Which model should I use?" with a model menu. In a forum thread the menu lists that forum's model tags, showing the short tag and sending the full `provider/model`. Elsewhere it lists up to 25 configured `provider/model` pairs. Choosing one loads that member's message again. The HTTP message omits `guild_id`, so the interaction's server is used, and a message that names another server is refused. It then posts another answer with that pair, stores it as the chat's model, and clears the menu. The post's tags stay as they are. Cooldown and the per-member lock still apply, and the same answer can be changed again after the new one is posted.
+The same member can press Change model. The bot then sends "Which model should I use?" with a model menu. In a forum thread the menu lists that forum's model tags, showing the short tag and sending the full `provider/model`. Elsewhere it lists up to 25 configured `provider/model` pairs. Choosing one loads that member's message again. The HTTP message omits `guild_id`, so the interaction's server is used, and a message that names another server is refused. It then posts another answer with that pair, stores it as the chat's model, and clears the menu. The post's tags stay as they are. The cooldown and conversation lock still apply, and the same answer can be changed again after the new one is posted.
 
 On success, and when the router did not set `skip_history`, the bot calls `conversation_append` with the full prompt and the full response. Forum answers do not append. They pass a `history_override` built from the thread, so the JSON conversation file is not the forum transcript. Forum turns still run the memory router, so an explicit preference request in a forum post can update memory. Visible thread text is still sent as context while memory is off, because that text is already in the channel.
 
@@ -180,7 +186,7 @@ The parent stages schedule changes until the chat attempt succeeds. It stores sc
 
 Named zones such as `America/New_York` use Jiff and the host's zoneinfo database. The Docker image installs `tzdata`. Windows builds bundle the time-zone database. Recurring schedules follow the local clock. A skipped time moves forward by the size of the gap for that occurrence. A repeated time runs once at the first occurrence.
 
-Skill HTTP calls time out after 10 seconds. Web search uses 25 seconds on the current chat endpoint. Research runs two of those searches at the same time and still counts as that reply's one web search. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The MCP client waits 30 seconds for one response line.
+Skill HTTP calls time out after 10 seconds. Web search uses 25 seconds on the current chat endpoint. Research runs two of those searches at the same time and still counts as that reply's one web search. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The MCP client allows 30 seconds for each RPC after a tool slot becomes available.
 
 ### Research evidence
 

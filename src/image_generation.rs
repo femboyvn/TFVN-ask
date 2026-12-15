@@ -596,7 +596,7 @@ impl OpenAiImages {
             })?;
         if !response.status().is_success() {
             eprintln!("OpenAI photo analysis returned HTTP {}.", response.status());
-            return Err(VISION_FAILED);
+            return Err(image_http_error(response).await);
         }
         let body = read_body(response, 64 * 1024)
             .await
@@ -636,37 +636,47 @@ impl OpenAiImages {
             .send()
             .await
             .map_err(request_error)?;
-        let status = response.status();
-        if status.is_success() {
-            let body = read_body(response, MAX_RESPONSE_BYTES).await?;
-            return decode_image(&body, upload_limit);
+        if !response.status().is_success() {
+            eprintln!("OpenAI Images returned HTTP {}.", response.status());
+            return Err(image_http_error(response).await);
         }
-        eprintln!("OpenAI Images returned HTTP {status}.");
-        match status {
-            StatusCode::BAD_REQUEST => {
-                let body = read_body(response, 64 * 1024).await.ok();
-                let payload = body
-                    .as_deref()
-                    .and_then(|body| serde_json::from_slice::<Value>(body).ok());
-                if payload
-                    .as_ref()
-                    .and_then(|value| value.pointer("/error/code"))
-                    .and_then(Value::as_str)
-                    == Some("moderation_blocked")
-                {
-                    Err("OpenAI declined this image request. Try a different prompt.")
-                } else {
-                    Err("OpenAI could not generate an image from this prompt.")
-                }
-            }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Err(
-                "Image generation is unavailable. Ask a server operator to check OpenAI access.",
-            ),
-            StatusCode::TOO_MANY_REQUESTS => {
-                Err("OpenAI is limiting image requests right now. Ask again later.")
-            }
-            _ => Err("OpenAI image generation failed. Ask again to try a new request."),
+        let body = read_body(response, MAX_RESPONSE_BYTES).await?;
+        decode_image(&body, upload_limit)
+    }
+}
+
+async fn image_http_error(response: Response) -> &'static str {
+    let status = response.status();
+    // Upstream messages can contain key fragments. Only match known error codes.
+    let payload = match status {
+        StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => read_body(response, 64 * 1024)
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_slice::<Value>(&body).ok()),
+        _ => None,
+    };
+    let code = payload
+        .as_ref()
+        .and_then(|value| value.pointer("/error/code"))
+        .and_then(Value::as_str);
+    match (status, code) {
+        (StatusCode::UNAUTHORIZED, Some("expired_secret_key")) => {
+            "The bot's OpenAI image key has expired. Ask a server operator to replace it."
         }
+        (StatusCode::UNAUTHORIZED, _) => {
+            "OpenAI authentication failed. Ask a server operator to check the image API key."
+        }
+        (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND, _) => {
+            "Image generation is unavailable. Ask a server operator to check OpenAI access."
+        }
+        (StatusCode::TOO_MANY_REQUESTS, _) => {
+            "OpenAI is limiting image requests right now. Ask again later."
+        }
+        (StatusCode::BAD_REQUEST, Some("moderation_blocked")) => {
+            "OpenAI declined this image request. Try a different prompt."
+        }
+        (StatusCode::BAD_REQUEST, _) => "OpenAI could not generate an image from this prompt.",
+        _ => "OpenAI image generation failed. Ask again to try a new request.",
     }
 }
 
@@ -748,6 +758,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     const IMAGE_RESPONSE: &str = r#"{"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"}]}"#;
+    const EXPIRED_KEY_RESPONSE: &str = r#"{"error":{"type":"invalid_request_error","code":"expired_secret_key","message":"private upstream detail"}}"#;
 
     fn photo_attachment(id: u64, url: &str, size: u32) -> serenity::all::Attachment {
         serde_json::from_value(json!({
@@ -1066,35 +1077,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_declined_photo_analysis_stops_before_sunburst() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (headers, _) = serve_request(
-                &listener,
-                200,
-                r#"{"choices":[{"finish_reason":"stop","message":{"refusal":"Declined"}}]}"#,
-                Duration::ZERO,
-            )
-            .await;
-            assert!(headers.starts_with("POST /v1/chat/completions "));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err()
-            );
-        });
+    async fn failed_photo_analysis_reports_the_cause_and_stops_before_sunburst() {
         let images = OpenAiImages::new("test-image-key").unwrap();
         let png = decode_image(IMAGE_RESPONSE.as_bytes(), 1024).unwrap();
         let source = photo_data_url(&png).unwrap();
-        assert_eq!(
-            images
-                .retouch(&base, "Retouch gently", &source, None, 1024)
-                .await
-                .unwrap_err(),
-            VISION_FAILED
-        );
-        server.await.unwrap();
+        for (status, body, expected) in [
+            (
+                200,
+                r#"{"choices":[{"finish_reason":"stop","message":{"refusal":"Declined"}}]}"#,
+                VISION_FAILED,
+            ),
+            (
+                401,
+                EXPIRED_KEY_RESPONSE,
+                "The bot's OpenAI image key has expired. Ask a server operator to replace it.",
+            ),
+            (
+                401,
+                r#"{"error":{"code":"invalid_api_key","message":"private upstream detail"}}"#,
+                "OpenAI authentication failed. Ask a server operator to check the image API key.",
+            ),
+            (
+                403,
+                "private upstream detail",
+                "Image generation is unavailable. Ask a server operator to check OpenAI access.",
+            ),
+            (
+                429,
+                "private upstream detail",
+                "OpenAI is limiting image requests right now. Ask again later.",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (headers, _) = serve_request(&listener, status, body, Duration::ZERO).await;
+                assert!(headers.starts_with("POST /v1/chat/completions "));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err()
+                );
+            });
+            assert_eq!(
+                images
+                    .retouch(&base, "Retouch gently", &source, None, 1024)
+                    .await
+                    .unwrap_err(),
+                expected,
+                "HTTP {status}"
+            );
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1199,6 +1233,18 @@ mod tests {
                 r#"{"error":{"code":"moderation_blocked","message":"private upstream detail"}}"#,
                 1024,
                 "OpenAI declined this image request. Try a different prompt.",
+            ),
+            (
+                401,
+                EXPIRED_KEY_RESPONSE,
+                1024,
+                "The bot's OpenAI image key has expired. Ask a server operator to replace it.",
+            ),
+            (
+                401,
+                "private upstream detail",
+                1024,
+                "OpenAI authentication failed. Ask a server operator to check the image API key.",
             ),
             (
                 429,

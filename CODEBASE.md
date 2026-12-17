@@ -145,7 +145,9 @@ The host resolves markers like `[[doc:K1]]` to `[K1]` with a filename, line rang
 
 ## Memory router
 
-`route_memory` is a separate completion with `MEMORY_ROUTER_PROMPT` and the public memory tools. It reads at most six tool calls. `memory_forget` and `memory_off` set `skip_history`, and later calls in that batch are skipped. The router runs on the default model, using the same endpoint retry order. Guild and user ids are injected in the client; the model cannot address another member. A router failure still produces a chat reply, with a note that no memory action was confirmed.
+`route_memory` sends a standalone nickname request such as `Call me River` or `Gọi tôi là Mộc` directly through the scoped `memory_update` tool. The same validation and opt-out apply. For forum chat, `ChatPrompt::Forum` resolves the latest speaker label after loading the updated preferences. Earlier messages retain their original labels.
+
+Other requests use a separate completion with `MEMORY_ROUTER_PROMPT` and the public memory tools. It reads at most six tool calls. `memory_forget` and `memory_off` set `skip_history`, and later calls in that batch are skipped. The router runs on the default model, using the same endpoint retry order. The client supplies the guild and user IDs so the model cannot address another member. A router failure still produces a chat reply, with a note that no memory action was confirmed.
 
 Public tools and their effects:
 

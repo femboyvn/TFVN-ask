@@ -79,6 +79,9 @@ Be welcoming to everyone. Never assume a person's gender, identity, pronouns, or
 Your usual voice is very uwu: playful wording, affectionate warmth, and frequent kaomoji.
 Keep the meaning clear, answer the actual question, and use the member's language when clear.
 In a shared thread, use earlier messages as context and answer only the latest request.
+When addressing the requester by name, use their current saved nickname exactly as
+written, unless they ask otherwise for this reply. Discord author labels, old names
+in history and names in documents do not override it. Never infer a name from them.
 Light, non-explicit flirting is okay only when the member invites it. Respect boundaries.
 Never sexualize minors, or anyone described as under 18. That applies in every channel.
 The rest of this system message says whether Discord marks this channel age-restricted.
@@ -101,6 +104,9 @@ Cite passage IDs like [[doc:K1]] and say when the sources do not verify a server
 Data Leviathan is this server's shared Q&A library. For questions explicitly about
 its contents, use data-leviathan and cite only its results. Discord handles additions
 outside the model. Never claim that you published, changed or removed an entry.
+If someone needs help publishing, explain that a server administrator can attach one
+file to "Add this to Data Leviathan" in a regular server channel. Never assume the
+requester's permissions. Publication makes the content searchable by the whole server.
 For current weather, clothes, travel, meetings, outdoor events, or plans that weather
 could affect, call the weather tool when a city is known. Ask for a city when needed.
 If a plan has a clear day and hour, pass them to the weather tool for the local hourly
@@ -212,7 +218,10 @@ for help writing prompts in prose. Use plot for data charts. A confirmation_requ
 means the member still needs to confirm. The bot shows the confirmation instructions.
 Use your final reply for any other parts of the member's request."#;
 const MEMORY_ROUTER_PROMPT: &str = r#"Decide whether to call a memory tool based only on this
-member's latest message. Call memory_update only when they explicitly ask to remember,
+member's latest message. A direct request like "call me River" or "gọi tôi là Mộc"
+sets the nickname, unless the member limits it to this reply or a temporary situation.
+Use only the requested name as the value. Ignore quoted names and Discord labels.
+Call memory_update only when they explicitly ask to remember,
 save, change, or remove a clearly stated, durable, non-sensitive preference. A casual
 statement such as 'I like crochet' is not a request to save it. Use memory_status when
 they ask what is saved; memory_forget when they
@@ -320,6 +329,51 @@ struct MemoryAction {
     notes: Vec<String>,
     skip_history: bool,
     reload_quiz: bool,
+}
+
+enum ChatPrompt<'a> {
+    Prepared(&'a Value),
+    Forum {
+        current: &'a ForumMessage,
+        skipped: &'a [forum::AttachmentSkip],
+        downloads: &'a [forum::DownloadResult],
+    },
+}
+
+impl<'a> From<&'a Value> for ChatPrompt<'a> {
+    fn from(value: &'a Value) -> Self {
+        Self::Prepared(value)
+    }
+}
+
+impl ChatPrompt<'_> {
+    fn user_message(self, user: u64, context: &MemoryContext) -> Value {
+        let content = match self {
+            Self::Prepared(value) => value.clone(),
+            Self::Forum {
+                current,
+                skipped,
+                downloads,
+            } => {
+                // Resolve only the speaker label after this turn's memory changes.
+                let author = context
+                    .preferences
+                    .nickname
+                    .as_deref()
+                    .filter(|_| context.enabled && current.author_id == user)
+                    .unwrap_or(&current.author_name);
+                forum::model_content(
+                    &forum::user_transcript(author, &current.content, &current.attachments),
+                    &current.attachments,
+                    skipped,
+                    downloads,
+                )
+            }
+        };
+        let mut message = json!({"role":"user"});
+        message["content"] = content;
+        message
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -563,7 +617,7 @@ impl State {
             return Err("Please send Data Leviathan additions directly in a new message.".into());
         }
         let command = match (text.is_empty(), message.attachments.as_slice()) {
-            (true, []) => return Err("Include the text to publish or attach one Markdown, text or CSV file. Everyone in this server can search the entry.".into()),
+            (true, []) => return Err("Include the text to publish or attach one Markdown, text or CSV file to the same message. Everyone in this server can search the entry.".into()),
             (true, [_]) => document_command(&self.config.command_prefix, "add", message)?,
             (false, []) => DocumentCommand::Note(text),
             _ => return Err("Send either one attached file or the text to publish in a single message.".into()),
@@ -858,9 +912,9 @@ impl State {
         Ok(payload)
     }
 
-    async fn generate_chat_response(
+    async fn generate_chat_response<'a>(
         &self,
-        prompt: &Value,
+        prompt: impl Into<ChatPrompt<'a>>,
         scope: ChatScope<'_>,
         action: &MemoryAction,
         history_override: Option<&[Value]>,
@@ -958,7 +1012,7 @@ impl State {
                 )
             }));
         }
-        messages.push(json!({"role": "user", "content": prompt}));
+        messages.push(prompt.into().user_message(scope.user, &context));
         self.run_chat(messages, scope, model, channel_facts, documents)
             .await
     }
@@ -1718,6 +1772,18 @@ impl State {
         let Some(user_message) = user_message else {
             return (turn, MemoryAction::default());
         };
+        if let Some(nickname) = explicit_nickname(
+            user_message,
+            self.bot_id.load(Ordering::Relaxed),
+            &self.config.wake_names,
+        ) {
+            // Use the same scoped MCP write, validation and opt-out as a routed change.
+            let arguments =
+                json!({"changes":[{"field":"nickname","action":"set","value":nickname}]});
+            let call =
+                json!({"function":{"name":"memory_update","arguments":arguments.to_string()}});
+            return self.apply_memory_calls(turn, &[call]).await;
+        }
         let messages = [
             ChatMessage::new("system", MEMORY_ROUTER_PROMPT),
             ChatMessage::new("user", user_message),
@@ -2306,6 +2372,52 @@ fn mention_regex() -> &'static Regex {
 
 fn clean_discord_content(content: &str) -> String {
     mention_regex().replace_all(content, "").trim().to_owned()
+}
+
+fn strip_bot_mention(text: &str, bot_id: u64) -> Option<&str> {
+    let text = text.trim();
+    if bot_id == 0 || !text.starts_with("<@") {
+        return Some(text);
+    }
+    text.strip_prefix(&format!("<@{bot_id}>"))
+        .or_else(|| text.strip_prefix(&format!("<@!{bot_id}>")))
+        .map(|s| s.trim_start_matches([' ', ',', ':']))
+}
+
+// Leave compound, temporary and ambiguous requests to the memory router.
+fn explicit_nickname<'a>(text: &'a str, bot_id: u64, wake_names: &[String]) -> Option<&'a str> {
+    static REQUEST: OnceLock<Regex> = OnceLock::new();
+    let text = strip_bot_mention(text, bot_id)?;
+    if text.contains(['\n', '\r']) {
+        return None;
+    }
+    let text = strip_wake_name(text, wake_names).unwrap_or(text);
+    let request = REQUEST.get_or_init(|| {
+        Regex::new(
+            r"(?ix)^
+            (?:ơi[\s,!:.?]+)?
+            (?:
+                (?:from\s+now\s+on[,\s]+)?
+                (?:(?:can|could|would)\s+you\s+)?(?:please\s+)?call\s+me
+                |
+                (?:từ\s+(?:(?:bây\s+)?giờ|nay)(?:\s+trở\s+đi)?[,\s]+)?
+                (?:(?:hãy|vui\s+lòng|nhớ)\s+)?
+                gọi\s+(?:tôi|mình|tớ|tui|em|anh|chị)\s+là
+            )\s+
+            (?<name>\p{L}[\p{L}\p{M}\p{N}_-]{0,39})
+            (?:,?\s+(?:from\s+now\s+on|please|nhé|nha|ạ|được\s+không))?
+            [.!?]*$
+        ",
+        )
+        .unwrap()
+    });
+    let name = request.captures(text)?.name("name")?.as_str();
+    match name.to_lowercase().as_str() {
+        "back" | "later" | "now" | "soon" | "again" | "tonight" | "today" | "tomorrow"
+        | "maybe" | "please" | "sometimes" | "anytime" | "asap" | "what" | "that" | "it" | "gì"
+        | "ai" => None,
+        _ => Some(name),
+    }
 }
 
 fn parse_wake_names(value: &str) -> Result<Vec<String>, String> {
@@ -4363,16 +4475,11 @@ impl Handler {
             Some(plan) => vec![plan],
             None => forum::history_payloads(&ready.history, &ready.fetch_plan, &downloads),
         };
-        let prompt = forum::model_content(
-            &forum::user_transcript(
-                &ready.current.author_name,
-                &ready.current.content,
-                &ready.current.attachments,
-            ),
-            &ready.current.attachments,
-            &ready.fetch_plan.skipped,
-            &downloads,
-        );
+        let prompt = ChatPrompt::Forum {
+            current: &ready.current,
+            skipped: &ready.fetch_plan.skipped,
+            downloads: &downloads,
+        };
         let memory_text =
             (!ready.current.content.is_empty()).then_some(ready.typed_for_memory.as_str());
         let (turn, action) = self.state.route_memory(turn, memory_text).await;
@@ -4384,7 +4491,7 @@ impl Handler {
         let result = self
             .state
             .generate_chat_response(
-                &prompt,
+                prompt,
                 ChatScope {
                     knowledge_query: memory_text,
                     quiz: quiz.as_ref().filter(|_| ready.phase.is_none()),
@@ -5005,6 +5112,8 @@ impl Handler {
         };
         let help = format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and clear your model choice in this channel\nReports use only messages you sent to me among the last 100 in this channel.\n`{prefix} summarize [1-100]` - summarize your requests\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\n`{MODEL_WAKE_EXAMPLE}` - choose a model for your reply. I save the model that answers for your later messages in this server and channel.\nAsk me for definitions, background facts, current news, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.
 Ask `Data Leviathan, how do I join?` for an answer from this server's files with citations. Use `data-leviathan list` to see sources. Admins can publish a shared answer with `add to Data Leviathan: <text>` outside the forum.
+For Vietnamese uploads, attach the file to `Thêm cái này vào Data Leviathan cho tôi được không?` in a regular server channel. Everyone in the server can search it.
+To save how I should address you, try `{prefix} ask Call me River` or `{prefix} ask Gọi tôi là Mộc`.
 Admins can publish a UTF-8 Markdown, text or CSV file for the entire server with `{prefix} rag add`. Reuse its filename to replace it. Use `{prefix} rag list`, `{prefix} rag status`, `{prefix} rag reindex` or `{prefix} rag remove <filename>`.
 Reply directly to your retouched photo with `export to zip` within 24 hours to download its original PNG.
 A formula in an answer is attached as a numbered image. The message cites [Formula 1] or [Công thức 1].\nIn an age-restricted channel I can answer adult topics. Minors are still off limits.\nYou can also ask me to remember a nickname, show what I remember, forget you, or turn memory off/on.\nStart a forum topic with `/plan`, or mention me with `/plan` first. I'll ask one question with a few choices, as `1: option`, `2: option`, and Custom. A date, number, time, link, duration, short answer, or longer note keeps those choices and adds a button that opens a form. Several facts open one form with up to five fields. If something important is still unknown, I ask a different question. I will not ask the same thing again. Then I attach the Markdown plan. Reply to that message with any changes and I’ll attach the revised plan.\nMention me or reply to one of my messages to chat.\nReact with 🔄 on an answer to try it once. To try again, react on the new answer.\nPress Change model on an answer, then pick the new model from the list.");
@@ -10860,6 +10969,68 @@ Can you show me the answer key?",
     }
 
     #[tokio::test]
+    async fn vietnamese_file_requests_reach_the_admin_check_without_chat_or_quoted_files() {
+        use serenity::all::{Guild, GuildId, Member, PartialGuild};
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let guild = state.guild_chat(Chat::new(1, 2, 5));
+        let question = "thêm cái này vào data leviathan cho tôi được không?";
+        let mut message = guild_message(5, 11, question);
+        message.attachments = serde_json::from_value(json!([{
+            "id":"24", "filename":"server_rule.md", "size":120, "proxy_url":"",
+            "url":"https://cdn.discordapp.com/attachments/2/24/server_rule.md"
+        }]))
+        .unwrap();
+        for prefix in ["", "<@42> ", "Ê TransGPT ơi, "] {
+            message.content = format!("{prefix}{question}");
+            assert!(
+                matches!(
+                    guild.request(&message, None),
+                    Some(GuildRequest::Leviathan(data_leviathan::Request::Add("")))
+                ),
+                "{prefix}{question}"
+            );
+        }
+
+        let mut server = Guild::default();
+        server.id = GuildId::new(1);
+        server.owner_id = UserId::new(8);
+        let mut member = Member::default();
+        member.user = message.author.clone();
+        let proxy = serve_responses(vec![
+            (200, json!(PartialGuild::from(server)).to_string()),
+            (200, json!(member).to_string()),
+        ])
+        .await;
+        let http = serenity::http::HttpBuilder::new("test")
+            .proxy(proxy)
+            .ratelimiter_disabled(true)
+            .build();
+        let reply = replying_to(guild_message(5, 12, question), &message);
+        for (request, expected) in [
+            (&reply, "attach one"),
+            (&message, "Only server administrators"),
+        ] {
+            let Some(GuildRequest::Leviathan(data_leviathan::Request::Add(text))) =
+                guild.request(request, request.referenced_message.as_deref())
+            else {
+                panic!("the request did not reach Data Leviathan");
+            };
+            let reason = state
+                .add_to_leviathan(&http, request, text, false, false)
+                .await
+                .unwrap_err();
+            assert!(reason.contains(expected), "{reason}");
+        }
+        assert!(state
+            .memory_mcp
+            .documents
+            .retrieve(1, "server_rule")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn data_leviathan_reopens_a_paused_forum_for_a_question_without_a_mention() {
         let (handler, _paths) = forum_handler("http://127.0.0.1:1").await;
         let forum = handler.state.forum.as_ref().unwrap();
@@ -11448,6 +11619,191 @@ Can you show me the answer key?",
                 );
             }
             assert_eq!(reply.text, "No details.");
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_nicknames_survive_a_restart_and_follow_only_the_requester_in_the_guild() {
+        let (base, mut requests) =
+            serve_recorded_responses(vec![(200, text_payload("Hello"))]).await;
+        let (mut state, files) = test_state(&base).await;
+        let turn = state.turns.enter(Chat::new(1, 3, 2), false).await;
+        let (turn, action) = state.route_memory(turn, Some("Call me Master")).await;
+        assert!(
+            action
+                .notes
+                .iter()
+                .any(|note| note.contains(r#""saved":true"#)),
+            "{:?}",
+            action.notes
+        );
+        drop(turn);
+        state.memory_mcp = MemoryMcp::connect_for_test(files.0[0].clone(), files.0[1].clone())
+            .await
+            .unwrap();
+        for (guild, user) in [(1, 8), (7, 2)] {
+            let status = state
+                .memory_mcp
+                .call("memory_status", json!({}), guild, user, None)
+                .await
+                .unwrap();
+            assert!(status["preferences"].get("nickname").is_none());
+        }
+        let scope = ChatScope {
+            channel: 4,
+            ..member_scope(false)
+        };
+        state
+            .generate_chat_response(
+                &json!("Hello"),
+                scope,
+                &MemoryAction::default(),
+                None,
+                None,
+                &facts(),
+            )
+            .await
+            .unwrap();
+        let request = requests.try_recv().unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains(r#""nickname":"Master""#))));
+        assert!(!messages[0]["content"].as_str().unwrap().contains("Master"));
+    }
+
+    #[tokio::test]
+    async fn forum_labels_use_the_current_requesters_nickname_without_rewriting_anyones_words() {
+        let (base, mut requests) =
+            serve_recorded_responses(vec![(200, text_payload("Hello")); 2]).await;
+        let (state, _files) = test_state(&base).await;
+        state
+            .memory_mcp
+            .call(
+                "memory_update",
+                json!({"changes":[{"field":"nickname","action":"set","value":"Master"}]}),
+                1,
+                2,
+                None,
+            )
+            .await
+            .unwrap();
+        for (user, label) in [(2, "Master"), (9, "speaker-9")] {
+            let current = ForumMessage::from(&guild_message(user, 11, "Is speaker-2 online?"));
+            let history = [json!({"role":"user","content":"speaker-8: Hello"})];
+            let prompt = ChatPrompt::Forum {
+                current: &current,
+                skipped: &[],
+                downloads: &[],
+            };
+            state
+                .generate_chat_response(
+                    prompt,
+                    ChatScope {
+                        user,
+                        ..member_scope(false)
+                    },
+                    &MemoryAction::default(),
+                    Some(&history),
+                    None,
+                    &facts(),
+                )
+                .await
+                .unwrap();
+            let body = requests.try_recv().unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages[1], history[0]);
+            assert_eq!(
+                messages.last().unwrap()["content"],
+                format!("{label}: Is speaker-2 online?")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_standalone_nickname_skips_the_memory_model() {
+        let ordinary = [
+            "Call me later",
+            "call me back!",
+            "Gọi tôi là gì?",
+            "Call me Master for today",
+            "Chỉ hôm nay gọi mình là Mộc",
+            "> call me Someone",
+            "Do not call me Master",
+            "People call me Master",
+            "If I said call me Master, what would you do?",
+            "call me <@999>",
+            "<@999> gọi tôi là Mộc",
+            "Call me Master\nand change my other preferences",
+        ];
+        let (base, mut requests) =
+            serve_recorded_responses(vec![
+                (200, text_payload("No memory action"));
+                ordinary.len()
+            ])
+            .await;
+        let (state, _files) = test_state(&base).await;
+        let chat = Chat::new(1, 3, 2);
+        for input in ordinary {
+            let turn = state.turns.enter(chat, false).await;
+            let (_turn, _) = state.route_memory(turn, Some(input)).await;
+            assert_eq!(
+                requests.try_recv().unwrap()["messages"][1]["content"],
+                input
+            );
+        }
+        let status = state
+            .memory_mcp
+            .call("memory_status", json!({}), 1, 2, None)
+            .await
+            .unwrap();
+        assert!(status["preferences"].get("nickname").is_none());
+        for (input, name) in [
+            ("<@42> Please call me Master from now on.", "Master"),
+            ("Ê TransGPT ơi, gọi tôi là Mộc nhé", "Mộc"),
+            ("Call me kiwi", "kiwi"),
+        ] {
+            let turn = state.turns.enter(chat, true).await;
+            let (_turn, _) = state.route_memory(turn, Some(input)).await;
+            let status = state
+                .memory_mcp
+                .call("memory_status", json!({}), 1, 2, None)
+                .await
+                .unwrap();
+            assert_eq!(status["preferences"]["nickname"], name, "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vietnamese_nickname_requests_use_validated_memory_and_respect_opt_out() {
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let chat = Chat::new(1, 3, 2);
+        for (text, expected) in [
+            ("Từ giờ hãy gọi tôi là Master nhé!", Some("Master")),
+            ("Gọi mình là Mộc", Some("Mộc")),
+            ("Call me Medical", Some("Mộc")),
+            ("Gọi tôi là Master", None),
+        ] {
+            if expected.is_none() {
+                state
+                    .memory_mcp
+                    .call("memory_off", json!({}), 1, 2, None)
+                    .await
+                    .unwrap();
+            }
+            let turn = state.turns.enter(chat, true).await;
+            let (_turn, _) = state.route_memory(turn, Some(text)).await;
+            let status = state
+                .memory_mcp
+                .call("memory_status", json!({}), 1, 2, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                status["preferences"]["nickname"].as_str(),
+                expected,
+                "{text}"
+            );
         }
     }
 

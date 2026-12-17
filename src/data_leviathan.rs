@@ -5,7 +5,7 @@ use serenity::all::{Message, MessageReferenceKind};
 use std::sync::OnceLock;
 
 pub const NO_ANSWER: &str = "I couldn't verify an answer in Data Leviathan. Try a different keyword or a more specific question.";
-pub const HELP: &str = "Ask `Data Leviathan, how do I join?` or `find the schedule in Data Leviathan`. Use `data-leviathan list` to see this server's sources. Admins can publish a note with `add to Data Leviathan: <text>` or attach a Markdown, text or CSV file to `add this to Data Leviathan` outside the forum. Everyone in this server can search it.";
+pub const HELP: &str = "Ask `Data Leviathan, how do I join?` or `find the schedule in Data Leviathan`. Use `data-leviathan list` to see this server's sources. Admins can publish a note with `add to Data Leviathan: <text>` or attach one Markdown, text or CSV file to `add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?` outside the forum. Everyone in this server can search it.";
 
 pub const GUIDANCE: &str = r#"
 
@@ -78,13 +78,7 @@ pub fn request<'a>(
     if !direct(message) {
         return None;
     }
-    let mut text = message.content.trim();
-    if bot_id != 0 && text.starts_with("<@") {
-        text = text
-            .strip_prefix(&format!("<@{bot_id}>"))
-            .or_else(|| text.strip_prefix(&format!("<@!{bot_id}>")))?
-            .trim_start_matches([' ', ',', ':']);
-    }
+    let text = crate::strip_bot_mention(&message.content, bot_id)?;
     parse(text).or_else(|| parse(crate::strip_wake_name(text, wake_names)?))
 }
 
@@ -116,6 +110,13 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
     };
     if first && (command.is_empty() || command.eq_ignore_ascii_case("help")) {
         return Some(Request::Help);
+    }
+    if let Some(payload) = vietnamese_add(command, after, first) {
+        return Some(if private_request(text, name.as_str(), command) {
+            Request::SharedOnly
+        } else {
+            Request::Add(payload)
+        });
     }
     let target =
         TARGET.get_or_init(|| Regex::new(r"(?i)\b(according to|to|into|in|from|on)$").unwrap());
@@ -217,6 +218,44 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
     })
 }
 
+fn vietnamese_add<'a>(command: &'a str, after: &'a str, name_first: bool) -> Option<&'a str> {
+    static ADD: OnceLock<Regex> = OnceLock::new();
+    static ENDING: OnceLock<Regex> = OnceLock::new();
+    let add = ADD.get_or_init(|| {
+        Regex::new(
+            r"(?ix)^
+            (?:ơi[\s,!:.?]+)?
+            (?:bạn\s+)?(?:(?:có\s+thể|vui\s+lòng|hãy)\s+)?
+            (?:thêm|lưu)\b
+            (?:\s+(?:cái\s+này|(?:file|tệp|tài\s+liệu|nội\s+dung)(?:\s+(?:này|đính\s+kèm))?))?
+        ",
+        )
+        .unwrap()
+    });
+    let rest = &command[add.find(command)?.end()..];
+    let tail = if name_first {
+        rest
+    } else {
+        if rest.trim().to_lowercase() != "vào" {
+            return None;
+        }
+        after
+    };
+    // Only a colon or line break introduces publishable text. A polite ending
+    // like “cho tôi được không?” belongs to the request for the attachment.
+    let (ending, payload) = tail.split_once([':', '\n']).unwrap_or((tail, ""));
+    let polite = ENDING.get_or_init(|| {
+        Regex::new(
+            r"(?ix)^
+            ,?\s*(?:(?:cho|giúp|hộ)\s+(?:tôi|mình|tớ|em|anh|chị)\b\s*)?
+            (?:được\s+không\b\s*)?(?:nhé|nha|ạ|với|đi)?[?!.\s]*$
+        ",
+        )
+        .unwrap()
+    });
+    polite.is_match(ending.trim()).then(|| payload.trim())
+}
+
 fn starts_yes_no_question(command: &str) -> bool {
     static AUXILIARY: OnceLock<Regex> = OnceLock::new();
     AUXILIARY
@@ -227,7 +266,7 @@ fn starts_yes_no_question(command: &str) -> bool {
 fn private_request(text: &str, name: &str, command: &str) -> bool {
     static PRIVATE: OnceLock<Regex> = OnceLock::new();
     let marker = PRIVATE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:private(?:ly)?|personal(?:ly)?|for (?:me|my eyes) only|only for me|do not share|don't share)\b").unwrap()
+        Regex::new(r"(?i)\b(?:private(?:ly)?|personal(?:ly)?|for (?:me|my eyes) only|only for me|do not share|don't share|riêng|cá nhân|chỉ cho (?:tôi|mình)|đừng chia sẻ)\b").unwrap()
     });
     // A note itself can legitimately discuss private channels. Check the request
     // up to the delimiter which introduces the data.
@@ -314,6 +353,53 @@ mod tests {
             ("Data Leviathan", Help),
         ] {
             assert_eq!(parse(text), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn vietnamese_additions_keep_only_the_explicit_payload() {
+        for (text, expected) in [
+            ("thêm cái này vào data leviathan cho tôi được không?", ""),
+            ("Thêm file này vào Data Leviathan giúp mình nhé!", ""),
+            (
+                "Bạn có thể thêm tệp đính kèm vào Data Leviathan được không?",
+                "",
+            ),
+            ("Lưu cái này vào Data Leviathan", ""),
+            ("Data Leviathan, thêm cái này cho mình nhé", ""),
+            (
+                "Thêm vào Data Leviathan: Q: Họp ở đâu?\nA: Phòng 304.",
+                "Q: Họp ở đâu?\nA: Phòng 304.",
+            ),
+            (
+                "Thêm cái này vào Data Leviathan cho tôi được không?\n# Nội quy",
+                "# Nội quy",
+            ),
+            (
+                "Data Leviathan, thêm: Giờ mở cửa là 8h.",
+                "Giờ mở cửa là 8h.",
+            ),
+        ] {
+            assert_eq!(parse(text), Some(Add(expected)), "{text}");
+        }
+    }
+
+    #[test]
+    fn vietnamese_discussion_and_private_requests_never_publish() {
+        for text in [
+            "Đừng thêm cái này vào data leviathan cho tôi được không?",
+            "Làm sao để thêm cái này vào Data Leviathan?",
+            "Tôi đã thêm cái này vào Data Leviathan.",
+            "Thêm cái này vào Data Leviathan có mất phí không?",
+            "Thêm cái này vào Data Leviathan nếu quản trị viên đồng ý.",
+            "> thêm cái này vào Data Leviathan cho tôi được không?",
+            "Thêm cái này vào Data Leviathan cho riêng tôi được không?",
+            "Thêm vào Data Leviathan chỉ cho mình: bí mật",
+            "Data Leviathan, thêm riêng cho mình: bí mật",
+            "Thêm cái này vào Data Leviathan nhưng đừng chia sẻ",
+            "Thêm lịch vào Data Leviathan: thông báo khác",
+        ] {
+            assert!(!matches!(parse(text), Some(Add(_))), "{text}");
         }
     }
 

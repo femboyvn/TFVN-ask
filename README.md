@@ -103,6 +103,7 @@ Outside forum threads, the first question uses `OPENAI_MODEL`. Later questions i
 | --- | --- | --- |
 | Admin | `Add to Data Leviathan: The Lantern group meets on Fridays in room 304.` | Publishes a shared note in a regular channel |
 | Admin | `Add this to Data Leviathan` with one supported file | Publishes the file or replaces the exact filename |
+| Admin | `Thêm cái này vào Data Leviathan cho tôi được không?` with one supported file | Publishes the attachment from that message for the whole server |
 | Member | `Data Leviathan, where does the Lantern group meet?` | Looks for a cited answer using this server's library only |
 | Member | `Find the Lantern schedule in Data Leviathan` or `data-leviathan find Lantern schedule` | Runs the same search without a bot mention |
 | Member | `data-leviathan list` | Lists the current sources and typed Q&A titles |
@@ -156,6 +157,8 @@ The bot needs outbound HTTPS to Discord, your chat API, and the sources above.
 ## Memory
 
 Memory is on until a member asks to turn it off. The bot saves a preference only when that member explicitly asks to remember, change, or remove it. Saying "I like crochet" does not store an interest.
+
+To set a nickname, send `KnownSphere, call me Master` or `!knowsphere ask Gọi tôi là Master`. With memory enabled, the nickname follows you across channels in this server and survives restarts and `!knowsphere new`. You can check it with `KnownSphere, what do you remember about me?` Direct Data Leviathan questions use the shared library and skip personal memory.
 
 Stored fields are a nickname, pronouns, up to 10 interests, and a reply style. Contact details, links, and sensitive topics are rejected. Members can ask what is saved, ask to forget it, or turn memory off and on.
 

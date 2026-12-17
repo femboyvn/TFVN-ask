@@ -15,6 +15,8 @@ Add to Data Leviathan: Q: Where does the Lantern group meet?
 A: We meet on Fridays in room 304.
 ```
 
+**In Vietnamese**, attach a file such as `server_rule.md` to the same message as `Thêm cái này vào Data Leviathan cho tôi được không?` in a regular server channel. For a typed entry, use `Thêm vào Data Leviathan: Buổi họp diễn ra lúc 19h thứ Sáu.` The bot checks your administrator permissions and confirms publication for the whole server. Check the result with `data-leviathan list`. If the file is on an earlier message, attach it again.
+
 Plain text also works. For a more useful source list, start a note with a short `Q:` line. The bot displays up to 80 characters of that question beside the note name. Each note gets a name such as `qa-12345.md`, where the number is the Discord message ID. The confirmation includes the name. Reposting identical text returns the saved name. Use `!knowsphere rag remove qa-12345.md` with the actual name to retire an answer. Publish the updated answer in a new message.
 
 **For many common questions**, attach a single `faq.md` or `faq.txt` to `Add this to Data Leviathan`. Replace these examples with your community's actual information.

@@ -97,11 +97,11 @@ Outside forum threads, the first question uses `OPENAI_MODEL`. Later questions i
 
 ## Server documents
 
-**Data Leviathan** is the server's shared Q&A library. Save a recurring answer once and let members look it up in chat or a forum post. Only the server owner and members with **Administrator** permission can publish, replace or remove entries. There are no personal libraries.
+**Data Leviathan** is the server's shared Q&A library. You can publish and look up recurring answers in chat, a forum post or a comment. Only the server owner and members with **Administrator** permission can publish, replace or remove entries. There are no personal libraries.
 
 | Who | Example | Result |
 | --- | --- | --- |
-| Admin | `Add to Data Leviathan: The Lantern group meets on Fridays in room 304.` | Publishes a shared note in a regular channel |
+| Admin | `Add to Data Leviathan: The Lantern group meets on Fridays in room 304.` | Publishes a shared note |
 | Admin | `Add this to Data Leviathan` with one supported file | Publishes the file or replaces the exact filename |
 | Admin | `Thêm cái này vào Data Leviathan cho tôi được không?` with one supported file | Publishes the attachment from that message for the whole server |
 | Member | `Data Leviathan, where does the Lantern group meet?` | Looks for a cited answer using this server's library only |
@@ -111,9 +111,9 @@ Outside forum threads, the first question uses `OPENAI_MODEL`. Later questions i
 Local keyword search works without an extra service or key. For matches across different wording, an operator can [enable local embeddings](docs/rag.md#optional-local-embeddings). For a larger FAQ, [start with several Q&A pairs in one file](docs/rag.md#community-qa).
 
 1. Put the facts you want to share in a UTF-8 `.md`, `.markdown`, `.txt`, or `.csv` file. For example, put `The Lantern group meets on Fridays in room 304.` in `events.md`.
-2. In a regular guild channel, attach the file to **the same message** as `!knowsphere rag add`. Wait for the publication confirmation. Use your configured prefix if you changed it.
+2. In chat or a forum thread, attach the file to **the same message** as `Add this to Data Leviathan`. Wait for the publication confirmation. Outside eligible forum threads, `!knowsphere rag add` also works.
 3. Ask `KnownSphere, where does the Lantern group meet?` in chat or an active forum post. The reply can cite `events.md` with a line number and a link to the upload message. Use specific words from the document for best results.
-4. To update the information, publish the same filename again. To stop retrieving it, send `!knowsphere rag remove events.md`. Use `!knowsphere rag list` to check the exact filename, including capitalization.
+4. To update the information, publish the same filename again. To remove it, use `!knowsphere rag list` and `!knowsphere rag remove events.md` outside eligible forum threads. Match the exact filename and use your configured prefix.
 
 **Publish only material everyone in the server may read.** Even a file added in a private channel can inform replies throughout the server. The link still requires access to the original message. Ordinary attachments and chat messages are never automatically added. Deleting the Discord upload does not delete the indexed copy. Removing a document leaves earlier replies and chat history in place.
 

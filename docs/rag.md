@@ -8,14 +8,14 @@ KnownSphere answers community questions using a shared library of notes and file
 
 > Have a quick question? Try `Data Leviathan, how do I join?` or `find the event schedule in Data Leviathan`. No mention needed. The bot answers here and links to the source. Type `data-leviathan list` to see what’s available. If a detail is missing, try a different keyword, then ask the team.
 
-**Add a recurring answer** in a regular server channel as the owner or an administrator. Send both lines in one message.
+**Add a recurring answer** as the server owner or an administrator. Send both lines in one message in server chat, a forum post or a comment.
 
 ```text
 Add to Data Leviathan: Q: Where does the Lantern group meet?
 A: We meet on Fridays in room 304.
 ```
 
-**In Vietnamese**, attach a file such as `server_rule.md` to the same message as `Thêm cái này vào Data Leviathan cho tôi được không?` in a regular server channel. For a typed entry, use `Thêm vào Data Leviathan: Buổi họp diễn ra lúc 19h thứ Sáu.` The bot checks your administrator permissions and confirms publication for the whole server. Check the result with `data-leviathan list`. If the file is on an earlier message, attach it again.
+**In Vietnamese**, attach a file such as `server_rule.md` to the same message as `Thêm cái này vào Data Leviathan cho tôi được không?`. For a typed entry, use `Thêm vào Data Leviathan: Buổi họp diễn ra lúc 19h thứ Sáu.` The bot checks your administrator permissions and confirms publication for the whole server. Check the result with `data-leviathan list`. If the file is on an earlier message, attach it again.
 
 Plain text also works. For a more useful source list, start a note with a short `Q:` line. The bot displays up to 80 characters of that question beside the note name. Each note gets a name such as `qa-12345.md`, where the number is the Discord message ID. The confirmation includes the name. Reposting identical text returns the saved name. Use `!knowsphere rag remove qa-12345.md` with the actual name to retire an answer. Publish the updated answer in a new message.
 
@@ -38,7 +38,7 @@ Members can ask `Data Leviathan, where can I park my bike?`, `find bicycle parki
 
 ## Publish and verify a file
 
-The server owner or a member with **Administrator** permission can run the following commands in a regular server channel. Replace `!knowsphere` with the configured prefix if needed. Management commands do not run in eligible forum threads.
+The server owner or a member with **Administrator** permission can publish directly in chat or a forum thread using the first two requests below. In a forum thread, the bot handles publication before choosing a chat model. Run the `!knowsphere rag` commands outside eligible forum threads. Replace `!knowsphere` with the configured prefix if needed.
 
 | Command | What happens |
 | --- | --- |
@@ -52,7 +52,7 @@ The server owner or a member with **Administrator** permission can run the follo
 
 **Every publication is server-wide.** There is no personal storage. Notes and files added in a private channel are searchable by the whole server. Use a channel everyone can read if everyone should be able to open the citation links. The skill accepts only the text supplied in the current request or one file on the same message. Ordinary messages, quoted text, forwarded messages and unrelated attachments are never ingested automatically. A retry or model change cannot publish data.
 
-For a quick check, save the following text as `guide.md` and attach it to `!knowsphere rag add`.
+For a quick check, save the following text as `guide.md` and attach it to `Add this to Data Leviathan`.
 
 ```markdown
 # Lantern club
@@ -61,7 +61,7 @@ We meet on Fridays in room 304.
 The west entrance has bicycle parking.
 ```
 
-1. Wait for the publication confirmation. Run `!knowsphere rag status` to check the index.
+1. Wait for the publication confirmation. Check for `guide.md` with `data-leviathan list`.
 2. Ask “KnownSphere, where does the Lantern club meet?” Look for room 304, a filename, a line reference and a link to the upload.
 3. Ask “What does the next passage in guide.md say about parking?” The model can read the surrounding text.
 4. Ask about a detail the file omits, such as the club fee. The model is instructed to acknowledge missing evidence.

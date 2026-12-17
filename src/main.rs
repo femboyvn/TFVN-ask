@@ -105,8 +105,8 @@ Data Leviathan is this server's shared Q&A library. For questions explicitly abo
 its contents, use data-leviathan and cite only its results. Discord handles additions
 outside the model. Never claim that you published, changed or removed an entry.
 If someone needs help publishing, explain that a server administrator can attach one
-file to "Add this to Data Leviathan" in a regular server channel. Never assume the
-requester's permissions. Publication makes the content searchable by the whole server.
+file to the same message as "Add this to Data Leviathan" in server chat or a forum
+thread. Never assume the requester's permissions. The whole server can search it.
 For current weather, clothes, travel, meetings, outdoor events, or plans that weather
 could affect, call the weather tool when a city is known. Ask for a city when needed.
 If a plan has a clear day and hour, pass them to the weather tool for the local hourly
@@ -596,7 +596,8 @@ impl State {
         args: &str,
     ) -> Result<String, String> {
         let command = document_command(&self.config.command_prefix, args, message)?;
-        self.run_document_command(http, message, command).await
+        self.run_document_command(http, message, command, false)
+            .await
     }
 
     async fn add_to_leviathan(
@@ -607,12 +608,6 @@ impl State {
         forum: bool,
         repeat: bool,
     ) -> Result<String, String> {
-        if forum {
-            return Err(
-                "Please add Data Leviathan entries in a regular server channel outside the forum."
-                    .into(),
-            );
-        }
         if repeat || !data_leviathan::direct(message) {
             return Err("Please send Data Leviathan additions directly in a new message.".into());
         }
@@ -622,7 +617,8 @@ impl State {
             (false, []) => DocumentCommand::Note(text),
             _ => return Err("Send either one attached file or the text to publish in a single message.".into()),
         };
-        self.run_document_command(http, message, command).await
+        self.run_document_command(http, message, command, forum)
+            .await
     }
 
     async fn run_document_command(
@@ -630,17 +626,23 @@ impl State {
         http: &Http,
         message: &Message,
         command: DocumentCommand<'_>,
+        forum: bool,
     ) -> Result<String, String> {
-        // A failed channel lookup also falls back to guild dispatch, without a cache entry.
-        if self.forum.is_some()
-            && self
-                .forum_channel_cache
+        // A failed channel lookup falls back to guild dispatch without a cache entry.
+        // Only explicit Data Leviathan additions can come from the forum handler.
+        let verified_forum = if self.forum.is_some() {
+            self.forum_channel_cache
                 .lock()
                 .await
                 .get(&message.channel_id)
-                != Some(&false)
-        {
-            return Err("Please manage documents in a verified channel outside the forum.".into());
+                .copied()
+        } else {
+            Some(false)
+        };
+        if verified_forum != Some(forum) {
+            return Err(
+                "I couldn't verify this channel for the document request. Please try again.".into(),
+            );
         }
         let id = message.guild_id.ok_or("Missing server for this command.")?;
         let permissions = async {
@@ -4660,6 +4662,14 @@ impl Handler {
             .await?;
             return Ok(None);
         }
+        // A direct publication needs no chat model, thread title or attachment history.
+        if let Some(data_leviathan::Request::Add(text)) =
+            data_leviathan::request(message, bot_id, &self.state.config.wake_names)
+        {
+            self.reply_to_leviathan_addition(http, message, text, true, repeat)
+                .await?;
+            return Ok(None);
+        }
         let thread = match message.channel_id.to_channel(http).await? {
             Channel::Guild(thread) => thread,
             _ => return Ok(None),
@@ -5001,6 +5011,22 @@ impl Handler {
         Ok(())
     }
 
+    async fn reply_to_leviathan_addition(
+        &self,
+        http: &Http,
+        message: &Message,
+        text: &str,
+        forum: bool,
+        repeat: bool,
+    ) -> BotResult<()> {
+        let result = self
+            .state
+            .add_to_leviathan(http, message, text, forum, repeat)
+            .await;
+        send_reply(http, message, result.unwrap_or_else(|reason| reason)).await?;
+        Ok(())
+    }
+
     async fn handle_leviathan(
         &self,
         ctx: &Context,
@@ -5034,11 +5060,9 @@ impl Handler {
                 return reply_document_list(ctx, message, &text).await;
             }
             Request::Add(text) => {
-                let result = self
-                    .state
-                    .add_to_leviathan(&ctx.http, message, text, forum, repeat)
+                return self
+                    .reply_to_leviathan_addition(&ctx.http, message, text, forum, repeat)
                     .await;
-                return reply(ctx, message, result.unwrap_or_else(|reason| reason)).await;
             }
             Request::Find("") => {
                 return reply(
@@ -5111,10 +5135,10 @@ impl Handler {
             "Wake names are disabled.".into()
         };
         let help = format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and clear your model choice in this channel\nReports use only messages you sent to me among the last 100 in this channel.\n`{prefix} summarize [1-100]` - summarize your requests\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\n`{MODEL_WAKE_EXAMPLE}` - choose a model for your reply. I save the model that answers for your later messages in this server and channel.\nAsk me for definitions, background facts, current news, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.
-Ask `Data Leviathan, how do I join?` for an answer from this server's files with citations. Use `data-leviathan list` to see sources. Admins can publish a shared answer with `add to Data Leviathan: <text>` outside the forum.
-For Vietnamese uploads, attach the file to `Thêm cái này vào Data Leviathan cho tôi được không?` in a regular server channel. Everyone in the server can search it.
+Ask `Data Leviathan, how do I join?` for a cited answer. Use `data-leviathan list` to see sources.
+In chat or a forum thread, admins can send `Add to Data Leviathan: <text>` or attach one UTF-8 Markdown, text or CSV file to `Add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Everyone in the server can search it.
 To save how I should address you, try `{prefix} ask Call me River` or `{prefix} ask Gọi tôi là Mộc`.
-Admins can publish a UTF-8 Markdown, text or CSV file for the entire server with `{prefix} rag add`. Reuse its filename to replace it. Use `{prefix} rag list`, `{prefix} rag status`, `{prefix} rag reindex` or `{prefix} rag remove <filename>`.
+Outside the forum, admins can also use `{prefix} rag add`, `{prefix} rag list`, `{prefix} rag status`, `{prefix} rag reindex` or `{prefix} rag remove <filename>`. Reuse a filename to replace it.
 Reply directly to your retouched photo with `export to zip` within 24 hours to download its original PNG.
 A formula in an answer is attached as a numbered image. The message cites [Formula 1] or [Công thức 1].\nIn an age-restricted channel I can answer adult topics. Minors are still off limits.\nYou can also ask me to remember a nickname, show what I remember, forget you, or turn memory off/on.\nStart a forum topic with `/plan`, or mention me with `/plan` first. I'll ask one question with a few choices, as `1: option`, `2: option`, and Custom. A date, number, time, link, duration, short answer, or longer note keeps those choices and adds a button that opens a form. Several facts open one form with up to five fields. If something important is still unknown, I ask a different question. I will not ask the same thing again. Then I attach the Markdown plan. Reply to that message with any changes and I’ll attach the revised plan.\nMention me or reply to one of my messages to chat.\nReact with 🔄 on an answer to try it once. To try again, react on the new answer.\nPress Change model on an answer, then pick the new model from the list.");
         for (index, chunk) in split_discord_message(&help).into_iter().enumerate() {
@@ -8520,6 +8544,13 @@ mod tests {
             .manage_documents(&http, &message, "remove guide.txt")
             .await
             .is_err());
+        for forum in [false, true] {
+            assert!(handler
+                .state
+                .add_to_leviathan(&http, &message, "test", forum, false)
+                .await
+                .is_err());
+        }
         assert!(requests.try_recv().is_err());
 
         message.channel_id = ChannelId::new(2);
@@ -10968,18 +10999,24 @@ Can you show me the answer key?",
         assert!(guild.request(&forwarded, None).is_none());
     }
 
-    #[tokio::test]
-    async fn vietnamese_file_requests_reach_the_admin_check_without_chat_or_quoted_files() {
-        use serenity::all::{Guild, GuildId, Member, PartialGuild};
-        let (state, _files) = test_state("http://127.0.0.1:1").await;
-        let guild = state.guild_chat(Chat::new(1, 2, 5));
-        let question = "thêm cái này vào data leviathan cho tôi được không?";
-        let mut message = guild_message(5, 11, question);
+    fn server_rules_upload(id: u64) -> Message {
+        let mut message =
+            guild_message(5, id, "thêm cái này vào data leviathan cho tôi được không?");
         message.attachments = serde_json::from_value(json!([{
             "id":"24", "filename":"server_rule.md", "size":120, "proxy_url":"",
             "url":"https://cdn.discordapp.com/attachments/2/24/server_rule.md"
         }]))
         .unwrap();
+        message
+    }
+
+    #[tokio::test]
+    async fn vietnamese_file_requests_reach_the_admin_check_without_chat_or_quoted_files() {
+        use serenity::all::{Guild, GuildId, Member, PartialGuild};
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let guild = state.guild_chat(Chat::new(1, 2, 5));
+        let mut message = server_rules_upload(11);
+        let question = message.content.clone();
         for prefix in ["", "<@42> ", "Ê TransGPT ơi, "] {
             message.content = format!("{prefix}{question}");
             assert!(
@@ -11005,7 +11042,7 @@ Can you show me the answer key?",
             .proxy(proxy)
             .ratelimiter_disabled(true)
             .build();
-        let reply = replying_to(guild_message(5, 12, question), &message);
+        let reply = replying_to(guild_message(5, 12, &question), &message);
         for (request, expected) in [
             (&reply, "attach one"),
             (&message, "Only server administrators"),
@@ -11050,7 +11087,7 @@ Can you show me the answer key?",
     }
 
     #[tokio::test]
-    async fn data_leviathan_only_saves_an_explicit_current_admin_addition_outside_the_forum() {
+    async fn data_leviathan_only_saves_an_explicit_current_admin_addition_in_guild_chat() {
         use serenity::all::{Guild, GuildId, Member, PartialGuild};
         let (state, _files) = test_state("http://127.0.0.1:1").await;
         let text = "Q: Where is the club?\nA: Room 304.";
@@ -11075,9 +11112,9 @@ Can you show me the answer key?",
             .proxy(proxy)
             .ratelimiter_disabled(true)
             .build();
-        for (forum, repeat) in [(true, false), (false, true), (false, false)] {
+        for repeat in [true, false] {
             assert!(state
-                .add_to_leviathan(&http, &message, text, forum, repeat)
+                .add_to_leviathan(&http, &message, text, false, repeat)
                 .await
                 .is_err());
             assert!(state
@@ -11129,6 +11166,146 @@ Can you show me the answer key?",
             .await
             .unwrap_err()
             .contains("either"));
+    }
+
+    async fn forum_publication_http(
+        message: &Message,
+        permissions: serenity::all::Permissions,
+    ) -> (Http, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        use serenity::all::{Guild, GuildId, Member, PartialGuild, Permissions, Role, RoleId};
+        let mut thread = GuildChannel::default();
+        thread.id = message.channel_id;
+        thread.guild_id = GuildId::new(1);
+        thread.kind = ChannelType::PublicThread;
+        thread.parent_id = Some(ChannelId::new(8));
+        let mut guild = Guild::default();
+        guild.id = thread.guild_id;
+        guild.owner_id = UserId::new(8);
+        for (id, permissions) in [(1, Permissions::empty()), (3, permissions)] {
+            let mut role = Role::default();
+            role.id = RoleId::new(id);
+            role.guild_id = guild.id;
+            role.permissions = permissions;
+            guild.roles.insert(role.id, role);
+        }
+        let mut member = Member::default();
+        member.user = message.author.clone();
+        member.roles.push(RoleId::new(3));
+        let mut responses = vec![(200, json!(thread).to_string())];
+        if message.id.get() != thread.id.get() {
+            responses.push((
+                200,
+                json!(guild_message(6, 2, "Unrelated starter")).to_string(),
+            ));
+        }
+        responses.extend([
+            (200, json!([message]).to_string()),
+            (200, json!(PartialGuild::from(guild)).to_string()),
+            (200, json!(member).to_string()),
+            (200, json!(guild_message(42, 12, "Reply")).to_string()),
+        ]);
+        let (proxy, sent) = serve_recorded_responses(responses).await;
+        let http = serenity::http::HttpBuilder::new("test")
+            .proxy(proxy)
+            .ratelimiter_disabled(true)
+            .build();
+        (http, sent)
+    }
+
+    #[tokio::test]
+    async fn forum_admin_can_publish_an_explicit_note_with_a_thread_citation() {
+        let (handler, _files) = forum_handler("http://127.0.0.1:1").await;
+        let text = "Q: Khi nào họp?\nA: Thứ Sáu.";
+        let message = guild_message(5, 11, &format!("Thêm vào Data Leviathan: {text}"));
+        let (http, mut replies) =
+            forum_publication_http(&message, serenity::all::Permissions::ADMINISTRATOR).await;
+        assert!(handler.is_new_forum_thread(&http, &message).await);
+        let state = &handler.state;
+        let forum = state.forum.as_ref().unwrap();
+        assert!(forum.set_paused(message.channel_id, true).await);
+        assert!(state
+            .manage_documents(&http, &message, "reindex")
+            .await
+            .is_err());
+        assert!(state
+            .add_to_leviathan(&http, &message, text, true, true)
+            .await
+            .is_err());
+        assert!(open_comment(&handler, &http, &message, false)
+            .await
+            .is_none());
+        assert!(!forum.is_paused(message.channel_id).await);
+        let reply = replies.try_recv().unwrap();
+        assert!(reply["content"]
+            .as_str()
+            .unwrap()
+            .contains("everyone in this server"));
+        assert_eq!(reply["allowed_mentions"]["replied_user"], false);
+        let hits = state
+            .memory_mcp
+            .documents
+            .call(1, "data-leviathan", json!({"query":"họp"}))
+            .await
+            .unwrap();
+        assert_eq!(hits["results"][0]["text"], text);
+        assert_eq!(
+            hits["results"][0]["source_url"],
+            "https://discord.com/channels/1/2/11"
+        );
+        assert!(state
+            .memory_mcp
+            .documents
+            .retrieve(2, "họp")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn forum_upload_checks_permissions_before_downloading_a_starter_file() {
+        let (handler, _files) = forum_handler("http://127.0.0.1:1").await;
+        let message = server_rules_upload(2);
+        let (http, mut replies) =
+            forum_publication_http(&message, serenity::all::Permissions::MANAGE_GUILD).await;
+        assert!(handler.is_new_forum_thread(&http, &message).await);
+        assert!(open_comment(&handler, &http, &message, false)
+            .await
+            .is_none());
+        let reply = replies.try_recv().unwrap();
+        assert!(reply["content"]
+            .as_str()
+            .unwrap()
+            .contains("Only server administrators"));
+        assert!(handler
+            .state
+            .memory_mcp
+            .documents
+            .retrieve(1, "server_rule")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn ordinary_forum_files_quotes_and_prefix_commands_stay_in_chat() {
+        let mut message = server_rules_upload(2);
+        for text in [
+            "",
+            "Explain these rules",
+            "> Add this to Data Leviathan",
+            "!knowsphere rag add",
+        ] {
+            let (handler, _files) = forum_handler("http://127.0.0.1:1").await;
+            message.content = text.to_owned();
+            let (http, mut requests) = discord_messages(vec![message.clone()], 204).await;
+            let opened = open_comment(&handler, &http, &message, false)
+                .await
+                .unwrap();
+            assert_eq!(opened.current.attachments.len(), 1);
+            while let Ok(request) = requests.try_recv() {
+                assert!(request.starts_with("GET ") && request.contains("/channels/2"));
+            }
+        }
     }
 
     #[tokio::test]

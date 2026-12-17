@@ -38,7 +38,9 @@ In text channels, other threads and posts older than the activation time, KnownS
 
 Ask `Data Leviathan, how do I join?` or `find the event schedule in Data Leviathan` without a bot mention. These [community Q&A requests](rag.md#community-qa) use only the latest question and published server sources. The bot replies in the thread with citations or says it couldn’t verify an answer. It can list the available sources with `data-leviathan list`.
 
-To [publish for the whole server](../README.md#server-documents), an administrator sends `Add to Data Leviathan: <text>` or attaches one file to `!knowsphere rag add` in a regular guild channel. Management commands do not run inside eligible forum posts. A file attached to a post stays part of that thread's context.
+The server owner or an administrator can [publish for the whole server](../README.md#server-documents) in the opening post or a comment. Send `Add to Data Leviathan: <text>` or attach one UTF-8 Markdown, text or CSV file to the same message as `Add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Wait for the confirmation in the thread. No model selection is needed.
+
+Ordinary attachments stay in the thread's context. To publish a file from an earlier message, attach it again with the request. Use prefix commands such as `!knowsphere rag remove` outside eligible forum threads.
 
 When KnownSphere answers a typed forum question, it automatically searches using only the latest typed text. The model can then use `rag_sources`, `rag_search` and `rag_read` to locate or expand relevant passages in that server. Members can ask for filenames and see answers even when they cannot open the original upload channel. Citation links still require access to that channel. See the [RAG operator guide](rag.md) for optional local embeddings and data handling.
 

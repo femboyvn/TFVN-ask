@@ -25,7 +25,7 @@ impl ChatMessage {
     }
 }
 
-fn read_json(path: &Path) -> Option<Value> {
+pub(crate) fn read_json(path: &Path) -> Option<Value> {
     match fs::read(path) {
         Ok(data) => match serde_json::from_slice(&data) {
             Ok(value) => Some(value),
@@ -42,15 +42,19 @@ fn read_json(path: &Path) -> Option<Value> {
     }
 }
 
-fn save_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
+pub(crate) fn save_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(data)?;
+    bytes.push(b'\n');
+    write_atomic(path, &bytes)
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut temp = path.as_os_str().to_os_string();
     temp.push(".tmp");
     let temp = PathBuf::from(temp);
-    let mut bytes = serde_json::to_vec_pretty(data)?;
-    bytes.push(b'\n');
     fs::write(&temp, bytes)?;
     fs::rename(temp, path)
 }

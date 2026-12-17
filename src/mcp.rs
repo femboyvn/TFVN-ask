@@ -1,7 +1,7 @@
 //! Local stdio MCP server and client for all durable bot state.
 
 use crate::storage::{parse_memory_changes, ConversationStore, MemoryStore};
-use crate::{quiz, skills};
+use crate::{quiz, rag, skills};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io;
@@ -14,8 +14,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 use tokio::task::JoinSet;
 
+mod documents;
+
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_CONCURRENT_SKILLS: usize = 4;
+const MAX_DOCUMENT_CALLS: usize = 4;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const PUBLIC_TOOLS: &[&str] = &[
     "memory_update",
@@ -107,13 +110,19 @@ pub fn tools_list() -> Vec<Value> {
 pub struct MemoryServer {
     conversations: ConversationStore,
     memories: MemoryStore,
+    documents: Arc<rag::Store>,
 }
 
 impl MemoryServer {
     pub fn new(conversation_path: PathBuf, memory_path: PathBuf) -> Self {
+        #[cfg(test)]
+        let documents = rag::Store::new(conversation_path.with_extension("rag"));
+        #[cfg(not(test))]
+        let documents = rag::Store::default();
         Self {
             conversations: ConversationStore::load(conversation_path),
             memories: MemoryStore::load(memory_path),
+            documents: Arc::new(documents),
         }
     }
 
@@ -271,12 +280,28 @@ fn tool_result(result: Result<Value, String>) -> Value {
     }
 }
 
+#[derive(Default)]
+struct Workers {
+    skills: JoinSet<Value>,
+    documents: JoinSet<Value>,
+}
+
+impl Workers {
+    async fn next(&mut self) -> Option<Result<Value, tokio::task::JoinError>> {
+        tokio::select! {
+            Some(result) = self.skills.join_next() => Some(result),
+            Some(result) = self.documents.join_next() => Some(result),
+            else => None,
+        }
+    }
+}
+
 fn dispatch_rpc(
     server: &mut MemoryServer,
     skill_client: &reqwest::Client,
     initialized: bool,
     request: Value,
-    skills: &mut JoinSet<Value>,
+    workers: &mut Workers,
 ) -> Option<Value> {
     let id = request.get("id")?.clone();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -286,20 +311,37 @@ fn dispatch_rpc(
         }
         "ping" => json!({}),
         "tools/list" if initialized => json!({"tools":tools_list()}),
-        "tools/call" if initialized => {
+        "tools/call" | documents::METHOD if initialized => {
             let params = &request["params"];
             let name = params["name"].as_str().unwrap_or("");
-            if MEMORY_TOOLS.contains(&name) {
+            let manage = method == documents::METHOD;
+            if !manage && MEMORY_TOOLS.contains(&name) {
                 // Only this loop owns the stores. Mutations run in wire order.
                 tool_result(server.call(name, &params["arguments"]))
-            } else if skills.len() >= MAX_CONCURRENT_SKILLS {
-                tool_result(Err("Too many active chat tools. Please try again.".into()))
             } else {
+                // Document reads should not wait behind unrelated HTTP or rendering tools.
+                let (tasks, limit) = if manage || rag::is_tool(name) {
+                    (&mut workers.documents, MAX_DOCUMENT_CALLS)
+                } else {
+                    (&mut workers.skills, MAX_CONCURRENT_SKILLS)
+                };
+                if tasks.len() >= limit {
+                    return Some(rpc_response(
+                        id,
+                        tool_result(Err("Too many active chat tools. Please try again.".into())),
+                    ));
+                }
                 let client = skill_client.clone();
+                let documents = Arc::clone(&server.documents);
                 let name = name.to_owned();
-                skills.spawn(async move {
-                    let result =
-                        skills::call(&client, &name, &request["params"]["arguments"]).await;
+                let mut request = request;
+                tasks.spawn(async move {
+                    let result = if manage {
+                        documents::manage(&documents, request["params"].take()).await
+                    } else {
+                        skills::call(&client, &documents, &name, &request["params"]["arguments"])
+                            .await
+                    };
                     rpc_response(id, tool_result(result))
                 });
                 return None;
@@ -345,7 +387,7 @@ where
     let mut server = MemoryServer::new(conversation_path, memory_path);
     let mut stdin = stdin.lines();
     let mut initialized = false;
-    let mut skills = JoinSet::new();
+    let mut workers = Workers::default();
     let mut eof = false;
     loop {
         let response = tokio::select! {
@@ -359,11 +401,11 @@ where
                         initialized = true;
                         None
                     }
-                    Ok(request) => dispatch_rpc(&mut server, &skill_client, initialized, request, &mut skills),
+                    Ok(request) => dispatch_rpc(&mut server, &skill_client, initialized, request, &mut workers),
                     Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
                 }
             }
-            Some(result) = skills.join_next(), if !skills.is_empty() => {
+            Some(result) = workers.next() => {
                 match result {
                     Ok(response) => Some(response),
                     Err(error) => {
@@ -392,6 +434,7 @@ type McpRead = Box<dyn AsyncRead + Unpin + Send>;
 type RpcReply = oneshot::Sender<Result<Value, String>>;
 
 struct ToolCall {
+    method: &'static str,
     params: Value,
     reply: RpcReply,
 }
@@ -435,7 +478,12 @@ impl Transport {
         // A large request and a large reply can fill both pipes at the same time.
         // Drain stdout even while writing, independently of any caller's cancellation.
         let write = async {
-            while let Some(ToolCall { params, reply }) = calls.recv().await {
+            while let Some(ToolCall {
+                method,
+                params,
+                reply,
+            }) = calls.recv().await
+            {
                 if reply.is_closed() {
                     continue;
                 }
@@ -446,8 +494,7 @@ impl Transport {
                     pending.retain(|_, sender| !sender.is_closed());
                     pending.insert(id, reply);
                 }
-                let request =
-                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params});
+                let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
                 tokio::time::timeout(RPC_TIMEOUT, write_rpc(&mut self.stdin, &request)).await??;
             }
             Ok(())
@@ -484,6 +531,7 @@ fn rpc_result(mut value: Value) -> Result<Value, String> {
 }
 
 pub struct MemoryMcp {
+    pub documents: documents::DocumentClient,
     calls: mpsc::Sender<ToolCall>,
     skill_slots: Arc<Semaphore>,
     model_tools: Vec<Value>,
@@ -495,9 +543,15 @@ pub(super) fn observe_calls(client: &mut MemoryMcp) -> mpsc::UnboundedReceiver<S
     let (names, observed) = mpsc::unbounded_channel();
     let (sender, mut calls) = mpsc::channel(8);
     let transport = std::mem::replace(&mut client.calls, sender);
+    client.documents.calls = client.calls.clone();
     tokio::spawn(async move {
         while let Some(call) = calls.recv().await {
-            let _ = names.send(call.params["name"].as_str().unwrap().to_owned());
+            let _ = names.send(
+                call.params["name"]
+                    .as_str()
+                    .unwrap_or(call.method)
+                    .to_owned(),
+            );
             if transport.send(call).await.is_err() {
                 break;
             }
@@ -521,7 +575,7 @@ fn model_tools_from_available(
             .get("inputSchema")
             .cloned()
             .ok_or("MCP tool missing inputSchema")?;
-        if strip_scope {
+        if strip_scope || rag::is_tool(name) {
             strip_scope_arguments(&mut schema);
         }
         if *name == "channel_context" {
@@ -679,13 +733,14 @@ impl MemoryMcp {
             .ok_or("Memory MCP tools/list returned no tools")?;
         let model_tools = model_tools_from_available(available, PUBLIC_TOOLS, true)?;
         let chat_tools = chat_tools_from_available(available)?;
-        let (calls, receiver) = mpsc::channel(MAX_CONCURRENT_SKILLS + 1);
+        let (calls, receiver) = mpsc::channel(MAX_CONCURRENT_SKILLS + MAX_DOCUMENT_CALLS + 1);
         tokio::spawn(async move {
             if let Err(error) = transport.run(receiver).await {
                 eprintln!("Memory MCP transport failed: {error}");
             }
         });
         Ok(Self {
+            documents: documents::DocumentClient::new(calls.clone()),
             calls,
             skill_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SKILLS)),
             model_tools,
@@ -710,44 +765,60 @@ impl MemoryMcp {
         channel: Option<u64>,
     ) -> Result<Value, String> {
         let arguments = scoped_arguments(arguments, guild, user, channel)?;
-        Self::call_tool(&self.calls, name, arguments).await
+        Self::rpc(
+            &self.calls,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await
     }
 
     pub async fn call_chat_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
-        if !self
-            .chat_tools
-            .iter()
-            .any(|tool| tool["function"]["name"] == name)
+        if rag::is_tool(name)
+            || !self
+                .chat_tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == name)
         {
             return Err("Unknown chat tool".into());
         }
         if !arguments.is_object() {
             return Err("MCP tool arguments must be an object".into());
         }
-        let slot = Arc::clone(&self.skill_slots)
+        let params = json!({"name":name,"arguments":arguments});
+        Self::limited_rpc(&self.calls, &self.skill_slots, "tools/call", params).await
+    }
+
+    async fn limited_rpc(
+        calls: &mpsc::Sender<ToolCall>,
+        slots: &Arc<Semaphore>,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let slot = Arc::clone(slots)
             .acquire_owned()
             .await
             .map_err(|_| "MCP is unavailable")?;
         // Dropping a Discord request does not cancel work already sent to the child.
         // Keep its slot until the child replies or the RPC times out.
-        let calls = self.calls.clone();
-        let name = name.to_owned();
+        let calls = calls.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            Self::call_tool(&calls, &name, arguments).await
+            Self::rpc(&calls, method, params).await
         })
         .await
         .map_err(|_| "MCP chat tool failed")?
     }
 
-    async fn call_tool(
+    async fn rpc(
         calls: &mpsc::Sender<ToolCall>,
-        name: &str,
-        arguments: Value,
+        method: &'static str,
+        params: Value,
     ) -> Result<Value, String> {
         let (reply, response) = oneshot::channel();
         let call = ToolCall {
-            params: json!({"name":name,"arguments":arguments}),
+            method,
+            params,
             reply,
         };
         let mut result = tokio::time::timeout(RPC_TIMEOUT, async {
@@ -786,10 +857,10 @@ mod tests {
         initialized: bool,
         request: Value,
     ) -> Option<Value> {
-        let mut skills = JoinSet::new();
-        match dispatch_rpc(server, skill_client, initialized, request, &mut skills) {
+        let mut workers = Workers::default();
+        match dispatch_rpc(server, skill_client, initialized, request, &mut workers) {
             Some(response) => Some(response),
-            None => skills.join_next().await.map(Result::unwrap),
+            None => workers.next().await.map(Result::unwrap),
         }
     }
 
@@ -831,6 +902,10 @@ mod tests {
                 "retouch_image",
                 "retouch_with_reference",
                 quiz::TOOL,
+                "rag_search",
+                "rag_sources",
+                "rag_read",
+                "data-leviathan",
                 "future_lookup"
             ]
         );
@@ -973,6 +1048,282 @@ mod tests {
     }
 
     #[test]
+    fn rag_catalog_keeps_server_scope_and_admin_methods_out_of_model_arguments() {
+        let catalog = tools_list();
+        let chat = chat_tools_from_available(&catalog).unwrap();
+        let router = model_tools_from_available(&catalog, PUBLIC_TOOLS, true).unwrap();
+        for (name, required) in [
+            ("rag_search", json!(["query"])),
+            ("data-leviathan", json!(["query"])),
+            ("rag_sources", json!([])),
+            ("rag_read", json!(["source_id", "passage"])),
+        ] {
+            let schema = &catalog.iter().find(|t| t["name"] == name).expect(name)["inputSchema"];
+            assert_eq!(schema["properties"]["guild_id"]["minimum"], 1);
+            assert!(schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("guild_id")));
+            let model = &chat.iter().find(|t| t["function"]["name"] == name).unwrap()["function"]
+                ["parameters"];
+            assert_eq!(model["additionalProperties"], false);
+            assert_eq!(model["required"], required);
+            for key in [
+                "guild_id",
+                "channel_id",
+                "user_id",
+                "message_id",
+                "url",
+                "path",
+            ] {
+                assert!(model["properties"].get(key).is_none());
+            }
+            assert!(!router.iter().any(|t| t["function"]["name"] == name));
+        }
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|t| t["name"].as_str().unwrap().starts_with("rag_"))
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn document_client_shares_changes_with_search_and_rejects_forged_scope() {
+        let (history, memory) = temp_pair("rag-client");
+        let root = history.with_extension("rag");
+        std::fs::create_dir(&root).unwrap();
+        let client = MemoryMcp::connect_for_test(history.clone(), memory.clone())
+            .await
+            .unwrap();
+        let docs = &client.documents;
+        for name in [
+            "data-leviathan",
+            "rag_search",
+            "rag_read",
+            "rag_sources",
+            "rag_publish",
+            "knowsphere/documents",
+        ] {
+            assert!(client
+                .call_chat_tool(name, json!({"guild_id":1}))
+                .await
+                .is_err());
+        }
+        for args in [
+            json!([]),
+            json!({"guild_id":2}),
+            json!({"channel_id":2}),
+            json!({"user_id":2}),
+        ] {
+            assert!(docs.call(1, "rag_sources", args).await.is_err());
+        }
+        for args in [
+            json!({"guild_id":2,"query":"orchid"}),
+            json!({"user_id":2,"query":"orchid"}),
+            json!({"channel_id":2,"query":"orchid"}),
+            json!({"action":"add","query":"orchid"}),
+        ] {
+            assert!(docs.call(1, "data-leviathan", args).await.is_err());
+        }
+        for name in [
+            "rag_publish",
+            "rag_remove",
+            "memory_forget",
+            "knowsphere/documents",
+        ] {
+            assert!(docs.call(1, name, json!({})).await.is_err());
+        }
+        assert!(docs.retrieve(1, "orchid").await.unwrap().is_none());
+        docs.publish(1, 2, 3, "info.md".into(), b"Old Orchid".to_vec())
+            .await
+            .unwrap();
+        let old = json!({"source_id":"3","passage":1});
+        assert_eq!(
+            docs.call(1, "rag_read", old.clone()).await.unwrap()["results"][0]["text"],
+            "Old Orchid"
+        );
+        assert!(docs.call(2, "rag_read", old.clone()).await.is_err());
+        assert!(docs.retrieve(2, "orchid").await.unwrap().is_none());
+        assert!(docs
+            .publish(1, 2, 4, "info.md".into(), vec![0xff])
+            .await
+            .is_err());
+        let text = format!("New Orchid\n\n{}", "long ".repeat(45_000));
+        docs.publish(1, 2, 4, "info.md".into(), text.into_bytes())
+            .await
+            .unwrap();
+        assert!(docs.call(1, "rag_read", old).await.is_err());
+        let hits = docs
+            .retrieve(1, "Where is\nOrchid?")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rag::context(&hits)[0]["text"], "New Orchid");
+        let reopened = MemoryMcp::connect_for_test(history, memory).await.unwrap();
+        assert!(reopened
+            .documents
+            .status(1)
+            .await
+            .unwrap()
+            .contains("embeddings are off"));
+        assert!(reopened
+            .documents
+            .reindex(1)
+            .await
+            .unwrap()
+            .contains("Rebuilt"));
+        assert_eq!(
+            reopened
+                .documents
+                .retrieve(1, "orchid")
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(reopened
+            .documents
+            .list(1)
+            .await
+            .unwrap()
+            .contains("info.md"));
+        reopened
+            .documents
+            .remove(1, "info.md".into())
+            .await
+            .unwrap();
+        assert!(reopened
+            .documents
+            .retrieve(1, "Orchid")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rag_rpc_returns_only_published_sources_and_reads_bounded_passages() {
+        let (conversation, memory) = temp_pair("rag-read");
+        let root = conversation.with_extension("rag");
+        std::fs::create_dir(&root).unwrap();
+        let store = crate::rag::Store::new(root.clone());
+        for (guild, id, name, contents) in [
+            (
+                1,
+                10,
+                "guide.md",
+                "Alpha\n\nOrchid desk\n\nUse door 4\n\nLast note.",
+            ),
+            (1, 11, "rooms.txt", "Orchid practice"),
+            (2, 12, "hidden.md", "Orchid private pass"),
+        ] {
+            store
+                .publish(guild, 4, id, name.into(), contents.as_bytes().to_vec())
+                .await
+                .unwrap();
+        }
+        drop(store);
+        let mut server = MemoryServer::new(conversation, memory);
+        let http = reqwest::Client::new();
+        let mut results = Vec::new();
+        for (name, args) in [
+            ("rag_sources", json!({"guild_id":1})),
+            (
+                "rag_search",
+                json!({"guild_id":1,"query":"orchid","source":"guide.md","limit":1}),
+            ),
+            (
+                "rag_read",
+                json!({"guild_id":1,"source_id":"10","passage":2,"count":2}),
+            ),
+            ("rag_search", json!({"guild_id":1,"query":"pelican"})),
+            (
+                "data-leviathan",
+                json!({"guild_id":1,"query":"orchid","source":"guide.md","limit":1}),
+            ),
+        ] {
+            let request =
+                json!({"id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            let value = handle_rpc(&mut server, &http, true, request).await.unwrap();
+            assert_eq!(value["result"]["isError"], false, "{name}");
+            let result = value["result"]["structuredContent"].clone();
+            assert!(!result.to_string().contains("private pass"));
+            results.push(result);
+        }
+        assert_eq!(results[0]["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(results[0]["sources"][0]["source"], "guide.md");
+        assert_eq!(results[0]["sources"][0]["passages"], 4);
+        assert!(!results[0].to_string().contains("desk"));
+        let matched = &results[1]["results"][0];
+        assert_eq!(matched["source_id"], "10");
+        assert_eq!(matched["passage"], 2);
+        assert_eq!(matched["line"], 3);
+        assert_eq!(matched["source_url"], "https://discord.com/channels/1/4/10");
+        assert_eq!(results[2]["results"].as_array().unwrap().len(), 2);
+        assert_eq!(results[2]["results"][1]["text"], "Use door 4");
+        assert!(!results[2].to_string().contains("Last note"));
+        assert_eq!(results[3]["results"], json!([]));
+        assert_eq!(results[4], results[1]);
+        for (name, args) in [
+            ("data-leviathan", json!({"query":"orchid"})),
+            ("data-leviathan", json!({"guild_id":1,"query":true})),
+            (
+                "data-leviathan",
+                json!({"guild_id":1,"query":"orchid","text":"poison"}),
+            ),
+            (
+                "rag_search",
+                json!({"guild_id":1,"query":"Orchid","user_id":2}),
+            ),
+            ("rag_search", json!({"guild_id":0,"query":"Orchid"})),
+            ("rag_search", json!({"query":"Orchid"})),
+            (
+                "rag_search",
+                json!({"guild_id":1,"query":"Orchid","limit":6}),
+            ),
+            (
+                "rag_search",
+                json!({"guild_id":1,"query":"Orchid","limit":"1"}),
+            ),
+            ("rag_search", json!({"guild_id":1,"query":" "})),
+            (
+                "rag_search",
+                json!({"guild_id":1,"query":"Orchid","source":"../guide.md"}),
+            ),
+            (
+                "rag_read",
+                json!({"guild_id":1,"source_id":"12","passage":1}),
+            ),
+            ("rag_read", json!({"guild_id":1,"source_id":10,"passage":1})),
+            (
+                "rag_read",
+                json!({"guild_id":1,"source_id":"10","passage":0}),
+            ),
+            (
+                "rag_read",
+                json!({"guild_id":1,"source_id":"10","passage":5}),
+            ),
+            (
+                "rag_read",
+                json!({"guild_id":1,"source_id":"10","passage":1,"count":4}),
+            ),
+            ("rag_sources", json!({"guild_id":1,"url":"x"})),
+            ("rag_sources", json!([])),
+            ("rag_publish", json!({"guild_id":1})),
+        ] {
+            let request =
+                json!({"id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            let value = handle_rpc(&mut server, &http, true, request).await.unwrap();
+            assert_eq!(value["result"]["isError"], true, "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn model_cannot_choose_another_members_scope() {
         let tools = model_tools_from_available(&tools_list(), PUBLIC_TOOLS, true).unwrap();
         assert_eq!(tools.len(), PUBLIC_TOOLS.len());
@@ -1028,7 +1379,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 32);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 36);
         let channel_context = tools["result"]["tools"]
             .as_array()
             .unwrap()
@@ -1463,6 +1814,12 @@ mod tests {
             }
             lookups.shutdown().await;
             // The callers are gone, but their lookups are still active in the child.
+            assert!(client
+                .documents
+                .retrieve(1, "guide")
+                .await
+                .unwrap()
+                .is_none());
             let next = client.call_chat_tool("calculate", json!({"expression":"7+5"}));
             tokio::pin!(next);
             let status = client.call("memory_status", json!({}), 1, 2, None);

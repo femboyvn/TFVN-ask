@@ -1,0 +1,118 @@
+# Data Leviathan
+
+KnownSphere answers community questions using a shared library of notes and files in the current Discord server. The existing MCP child handles search, so the default setup needs no new process, network port or API key. BM25 keyword search works immediately. You can also [enable local embeddings](#optional-local-embeddings) for questions phrased differently from the documents.
+
+## Community Q&A
+
+**A message to pin in your help channel**
+
+> Have a quick question? Try `Data Leviathan, how do I join?` or `find the event schedule in Data Leviathan`. No mention needed. The bot answers here and links to the source. Type `data-leviathan list` to see what’s available. If a detail is missing, try a different keyword, then ask the team.
+
+**Add a recurring answer** in a regular server channel as the owner or an administrator. Send both lines in one message.
+
+```text
+Add to Data Leviathan: Q: Where does the Lantern group meet?
+A: We meet on Fridays in room 304.
+```
+
+Plain text also works. For a more useful source list, start a note with a short `Q:` line. The bot displays up to 80 characters of that question beside the note name. Each note gets a name such as `qa-12345.md`, where the number is the Discord message ID. The confirmation includes the name. Reposting identical text returns the saved name. Use `!knowsphere rag remove qa-12345.md` with the actual name to retire an answer. Publish the updated answer in a new message.
+
+**For many common questions**, attach a single `faq.md` or `faq.txt` to `Add this to Data Leviathan`. Replace these examples with your community's actual information.
+
+```text
+Q: How do I join the Lantern group?
+A: Visit the welcome desk before your first meeting.
+
+Q: Where does the Lantern group meet?
+A: We meet on Fridays in room 304.
+
+Q: Where can I park my bicycle?
+A: Use the racks by the west entrance.
+```
+
+Keep each question on a separate line starting with `Q:` or `Question:` and put the answer below it. Short question lines stay with their answers during retrieval. Re-upload the exact filename to update all its answers together.
+
+Members can ask `Data Leviathan, where can I park my bike?`, `find bicycle parking in Data Leviathan` or `data-leviathan find bicycle parking`. Direct requests work in server chat and eligible forum posts. A named search uses only the current question and server sources. It can try alternate keywords and read neighboring passages. The bot supplies line references and links to the Discord publication. For notes, line numbers start at the beginning of the saved text. If no answer has a valid passage citation, it says it couldn’t verify an answer. Chat history, personal memory and web tools stay out of these searches. Questions do not create library entries.
+
+## Publish and verify a file
+
+The server owner or a member with **Administrator** permission can run the following commands in a regular server channel. Replace `!knowsphere` with the configured prefix if needed. Management commands do not run in eligible forum threads.
+
+| Command | What happens |
+| --- | --- |
+| `data-leviathan add <text>` | Publish the typed text as a shared Q&A note. |
+| `Add this to Data Leviathan` | Publish one file attached to this message. |
+| `!knowsphere rag add` | Attach one file to this message. Reusing the exact filename replaces the previous version. |
+| `!knowsphere rag list` | Show the exact filenames, including capitalization. |
+| `!knowsphere rag status` | Check file and passage counts and see whether embeddings are off, building, ready or temporarily unavailable. |
+| `!knowsphere rag reindex` | Rebuild keyword indexes from the saved text and refresh any configured embeddings. |
+| `!knowsphere rag remove guide.md` | Stop retrieving this file and discard its vector cache. |
+
+**Every publication is server-wide.** There is no personal storage. Notes and files added in a private channel are searchable by the whole server. Use a channel everyone can read if everyone should be able to open the citation links. The skill accepts only the text supplied in the current request or one file on the same message. Ordinary messages, quoted text, forwarded messages and unrelated attachments are never ingested automatically. A retry or model change cannot publish data.
+
+For a quick check, save the following text as `guide.md` and attach it to `!knowsphere rag add`.
+
+```markdown
+# Lantern club
+We meet on Fridays in room 304.
+
+The west entrance has bicycle parking.
+```
+
+1. Wait for the publication confirmation. Run `!knowsphere rag status` to check the index.
+2. Ask “KnownSphere, where does the Lantern club meet?” Look for room 304, a filename, a line reference and a link to the upload.
+3. Ask “What does the next passage in guide.md say about parking?” The model can read the surrounding text.
+4. Ask about a detail the file omits, such as the club fee. The model is instructed to acknowledge missing evidence.
+5. Publish a revised copy to update it, or use `!knowsphere rag remove guide.md` to remove the example.
+
+### File limits
+
+Use UTF-8 Markdown (`.md`, `.markdown`), plain text (`.txt`) or CSV (`.csv`). Each server can store 16 files. Each file can contain up to 256 KiB and 1,024 passages. Filenames can contain up to 80 letters, digits, spaces, dots, hyphens, underscores and parentheses. Each server can also store 64 typed notes of up to 4,096 characters and 32 passages each. Discord's message length limit still applies.
+
+Use descriptive filenames and short headings. Separate topics with blank lines. The index splits long paragraphs and groups CSV lines into passages of up to 1,000 characters. Short Markdown headings or the first CSV line provide context. Include column names on the first line and keep each CSV record on one line for accurate references.
+
+## How answers use the tools
+
+For a typed chat or forum turn, the bot automatically searches the latest question and supplies up to three relevant passages to the selected chat model. During an active quiz, the bot first distinguishes quiz submissions from ordinary chat. Submissions skip retrieval. The model can use these read-only tools for follow-up questions and more precise lookups.
+
+| Tool | Model arguments | Result |
+| --- | --- | --- |
+| `data-leviathan` | `query`, optional exact `source` filename and `limit` from 1 to 5 | Ranked community Q&A notes and file passages |
+| `rag_search` | `query`, optional exact `source` filename and `limit` from 1 to 5 | Ranked passages with source and line information |
+| `rag_sources` | None | Filenames, Q&A titles, source IDs, links and passage counts |
+| `rag_read` | `source_id`, `passage` starting at 1 and optional `count` from 1 to 3 | Consecutive passages from that version of the file |
+
+The host supplies the server ID and rejects attempts to choose a different scope. A replacement gets a new upload ID. After a replacement, the model must use a current ID. Each model attempt can make up to four document calls and use up to twelve distinct passages. Repeated passages keep their citation IDs. The bot builds the citation links from Discord message metadata. A link under “Related server documents” is a suggested match when the model omitted a citation.
+
+## Optional local embeddings
+
+Use an embedding service you operate and trust. Set both variables in the bot environment and restart KnownSphere. Replace the example URL and model with your service's full embeddings endpoint and its model name.
+
+```dotenv
+RAG_EMBEDDING_URL=http://127.0.0.1:8080/v1/embeddings
+RAG_EMBEDDING_MODEL=your-local-model
+RAG_MIN_SIMILARITY=0.60
+```
+
+The URL accepts HTTP or HTTPS on `localhost`, a loopback address, a private IPv4 address or a unique-local IPv6 address. In Docker, loopback refers to the bot container. For a separate container or host, use a reachable private IP. The client disables proxies and redirects, rejects URL credentials, query strings and fragments, and sends no chat API key. Use HTTPS when crossing an untrusted network.
+
+The endpoint receives a JSON POST with `model` and an `input` array containing up to 16 strings. During indexing each string contains a filename and passage. Searches send one string containing the query. A compatible response gives one vector per input, with zero-based indices. For one input a minimal example is
+
+```json
+{"data":[{"index":0,"embedding":[0.6,0.8]}]}
+```
+
+Use a consistent vector width from 1 to 4,096 and finite nonzero vectors. Responses are limited to 2 MiB. The bot normalizes vectors and combines cosine similarity and BM25 rankings using reciprocal rank fusion. The optional `RAG_MIN_SIMILARITY` sets the minimum cosine similarity, above 0 and at most 1. Raise it if unrelated passages appear. Lower it if known paraphrases are missed.
+
+### Operations and recovery
+
+- Files are searchable by keyword while two background workers build embeddings. Accessing a server after restart loads saved vectors or starts indexing missing ones. Use `rag status` to check progress.
+- A query embedding has a two-second timeout. Document reads have a three-second budget including queue time. Endpoint outages trigger a 30-second pause before another attempt on access. Rejected inputs fall back to keyword search without pausing other servers.
+- A new model name, URL, incompatible vector width or damaged cache triggers a rebuild. When replacing a model behind the same URL and name with another of the same width, run `rag reindex` in each affected server.
+- Remove both embedding settings and restart to return to keyword-only search. Reindexing with embeddings disabled removes the saved vector caches for the current files.
+
+## Data handling
+
+Keep the working directory persistent and restrict access to it. Docker uses the existing `/data` volume. The child stores each server's source text and Discord message references in `.knownsphere_rag/<guild_id>.json`. The adjacent `*.vectors` files are rebuildable caches. Back up the JSON files and run one bot instance per storage directory.
+
+Document search works independently of member memory. The configured chat provider receives retrieved passages and can request more through tools. Enabling embeddings also sends published passage text and search queries to the configured local endpoint. Treat both providers as part of your data boundary. When a document is removed, previous messages, chat history, backups and responses already in progress may still contain its information. Deleting the Discord upload alone leaves the stored copy available for retrieval.

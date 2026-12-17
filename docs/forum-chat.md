@@ -22,7 +22,7 @@ When a member replies directly to another person or starts a comment by mentioni
 
 For an unclear comment, KnownSphere checks whether another person has spoken in the preceding five text messages. If so, the default model sees those messages and the new text, up to 1,000 characters each, to decide who is being addressed. The check uses no attachments, tools or saved memory. If the model is uncertain, returns an invalid answer or takes longer than three seconds, the usual answer path continues.
 
-**To resume**, any member can mention KnownSphere, reply directly to one of its messages, or start a message with a configured wake name. For example, after two members discuss an explanation, either can ask `KnownSphere, is that explanation correct?` An explicit invitation takes priority even when replying to another member.
+**To resume**, any member can mention KnownSphere, reply directly to one of its messages, start a message with a configured wake name or ask Data Leviathan directly. For example, after two members discuss an explanation, either can ask `KnownSphere, is that explanation correct?` An explicit invitation takes priority even when replying to another member.
 
 A pause lasts until someone invites the bot back, including across restarts. During the pause, ordinary comments cause no further AI checks, reactions, answers, attachment downloads, memory changes or cooldowns. The bot keeps the selected model and answers only the new request. Messages and attachments shared during the pause can still appear in later answers under the usual context limits. Authorized buttons, quiz controls, 🔄 retries and **Change model** remain available without resuming automatic replies. Reminders and prompts that members scheduled earlier still run at the requested time.
 
@@ -30,9 +30,17 @@ The bot records paused post IDs in `paused_threads` in `.knownsphere_forum_state
 
 ## Outside eligible posts
 
-In text channels, other threads and posts older than the activation time, KnownSphere responds to commands, mentions, direct replies and wake names. It ignores ordinary member conversation and runs no conversation classifier. A reply can bring in your earlier requests to KnownSphere and its verified replies to you. To revise a plan or retouch a previously shared photo, reply to a message from your own exchange with the bot. You can also attach a photo directly to your request.
+In text channels, other threads and posts older than the activation time, KnownSphere responds to commands, mentions, direct replies, wake names and explicit Data Leviathan requests. It ignores ordinary member conversation and runs no conversation classifier. A reply can bring in your earlier requests to KnownSphere and its verified replies to you. To revise a plan or retouch a previously shared photo, reply to a message from your own exchange with the bot. You can also attach a photo directly to your request.
 
 `summarize`, `actions` and `decisions` use only your messages to KnownSphere from the preceding 100 messages in the channel. The optional count selects up to that many matching messages. Older saved history remains on disk but is excluded from model context because it may contain other members' text. Saved preferences and opt-outs still apply.
+
+## Server documents
+
+Ask `Data Leviathan, how do I join?` or `find the event schedule in Data Leviathan` without a bot mention. These [community Q&A requests](rag.md#community-qa) use only the latest question and published server sources. The bot replies in the thread with citations or says it couldn’t verify an answer. It can list the available sources with `data-leviathan list`.
+
+To [publish for the whole server](../README.md#server-documents), an administrator sends `Add to Data Leviathan: <text>` or attaches one file to `!knowsphere rag add` in a regular guild channel. Management commands do not run inside eligible forum posts. A file attached to a post stays part of that thread's context.
+
+When KnownSphere answers a typed forum question, it automatically searches using only the latest typed text. The model can then use `rag_sources`, `rag_search` and `rag_read` to locate or expand relevant passages in that server. Members can ask for filenames and see answers even when they cannot open the original upload channel. Citation links still require access to that channel. See the [RAG operator guide](rag.md) for optional local embeddings and data handling.
 
 ## Practice quizzes and review sheets
 

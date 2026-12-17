@@ -452,6 +452,7 @@ pub fn audience(
     if crate::mentions_bot(message, bot_id)
         || direct_reply.is_some_and(|m| m.author.id.get() == bot_id)
         || crate::strip_wake_name(&message.content, wake_names).is_some()
+        || crate::data_leviathan::request(message, bot_id, wake_names).is_some()
     {
         return Audience::KnownSphere;
     }

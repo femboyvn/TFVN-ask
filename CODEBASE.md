@@ -1,6 +1,6 @@
 # Codebase
 
-KnownSphere is a guild Discord companion. Members talk to it with a prefix, a mention, a reply, or a wake name. It can also own one forum channel, where each new post is a chat thread bound to a model tag. Preferences and a short per-channel history are stored as JSON and reached through a local [MCP](https://modelcontextprotocol.io) stdio server.
+KnownSphere is a guild Discord companion. Members talk to it with a prefix, a mention, a reply, a wake name or a direct Data Leviathan request. It can also own one forum channel, where each new post is a chat thread bound to a model tag. Preferences and a short per-channel history are stored as JSON and reached through a local [MCP](https://modelcontextprotocol.io) stdio server.
 
 The Cargo package is `knowsphere` (edition 2021). The crate is a binary only: `src/main.rs` declares every module. Repository: `https://github.com/kienfssc/TFVN-ask`.
 
@@ -17,11 +17,12 @@ knowsphere                 OpenAI-compatible POST /chat/completions
       v
 MemoryServer  --->  conversations JSON + memories JSON
               --->  read-only tools (weather, quotes, dictionary, Wikipedia, charts)
+              --->  guild documents and search indexes ---- optional local embeddings
 ```
 
 `MemoryMcp::connect` in `src/mcp.rs` spawns `std::env::current_exe()` with `--memory-mcp`, performs `initialize`, sends `notifications/initialized`, and caches `tools/list`. Protocol version is `2025-11-25`. The child is killed when the parent drops it. The parent's `reqwest::Client` is for the chat API. The child builds its own client for skill tools.
 
-After initialization the client writes requests and reads replies independently, matching them by JSON-RPC ID. The child runs up to four read-only tools concurrently across chats. Additional calls wait in the parent. Memory and quiz operations run in request order in the child and stay available while the tools are busy.
+After initialization the client writes requests and reads replies independently, matching them by JSON-RPC ID. The child runs up to four ordinary read-only tools and four document operations concurrently in separate pools. Additional calls wait in the parent. Memory and quiz operations run in request order in the child and stay available while the tools are busy.
 
 If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelType::Forum`, ensures model tags exist, and keeps a `ForumRuntime` on `State`. A bad forum id or a non-forum channel aborts the process.
 
@@ -33,6 +34,7 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/turns.rs` | Conversation ordering, cooldowns and coordination of member-wide memory changes |
 | `src/forum.rs` | Forum tags, eligibility, audience detection, shared thread context, titles and persistent pauses |
 | `src/mcp.rs` | MCP server and client, tool catalog, scope injection |
+| `src/mcp/documents.rs` | Scoped document client and private management requests |
 | `src/storage.rs` | Conversation and memory JSON stores, preference validation |
 | `src/skills.rs` | Weather, quotes, clock, dice, charts, exports, plans, channel context, and dispatch into calculator, knowledge, plot, export, and plan |
 | `src/calculator.rs` | Arithmetic parser used by the `calculate` and `plot` tools |
@@ -44,6 +46,10 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/schedule.rs` | Reminder and scheduled reply timing, storage, and tools available during delivery |
 | `src/plan.rs` | Numbered choices for a `/plan` question, and the Markdown file: intention, focus, then steps |
 | `src/knowledge.rs` | Free Dictionary API and English Wikipedia search |
+| `src/data_leviathan.rs` | Community Q&A requests, source listing, restricted search guidance and tool selection |
+| `src/rag.rs` | Admin-published guild files and notes, local passage ranking and Discord source citations |
+| `src/rag/tools.rs` | Read-only document tool schemas, argument validation and bounded passage reads |
+| `src/rag/embeddings.rs` | Local embedding client, vector cache, background indexing and hybrid ranking |
 | `src/research.rs` | Parse and merge a two-query research request. The parent runs each query through `web_search`. |
 | `src/tool_metrics.rs` | Track per-tool outcomes and elapsed time in the parent process |
 
@@ -54,10 +60,11 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 1. When forum mode is on, take the lock `forum:{channel_id}`. In an eligible thread, `answer_forum_message` handles the message, including any pause or resume, and returns. Prefix commands do not run there.
 2. A message equal to `COMMAND_PREFIX` shows help.
 3. A message that starts with `COMMAND_PREFIX` plus a space is a command.
-4. A model wake such as `Using demo model, explain lift` selects a model for the request.
-5. A mention of the bot chats, with mention markup removed.
-6. A direct reply to the bot chats. An empty reply becomes "Continue from the message I replied to." and skips the memory router.
-7. A wake name at the start, optionally after hey/hi/hello/yo/ê/này/alo, chats. Matching is case-insensitive and requires a boundary.
+4. A direct `data-leviathan` request or a question such as “Find the schedule in Data Leviathan” enters the [community Q&A path](#server-documents) without a mention.
+5. A model wake such as `Using demo model, explain lift` selects a model for the request.
+6. A mention of the bot chats, with mention markup removed.
+7. A direct reply to the bot chats. An empty reply becomes "Continue from the message I replied to." and skips the memory router.
+8. A wake name at the start, optionally after hey/hi/hello/yo/ê/này/alo, chats. Matching is case-insensitive and requires a boundary.
 
 A mention whose cleaned text starts with `/plan`, or a new forum topic whose opening message starts with `/plan`, starts a plan session. The first reply asks one question that follows from that message and does not attach a file. A later comment in that topic, a reply to the bot along that mention's reference chain, or a numbered choice continues the session. That turn asks one more question only when an important unknown is still unanswered and was not already asked. Otherwise it attaches the Markdown file. The bot counts questions from its Discord message controls. After three questions, it removes `plan_ask` and requests the plan file. The opening question calls `plan_ask`. The reply shows that question as `1: …`, `2: …`, and custom input last, with a button for each line. Custom opens a text box. A date, number, time, link, duration, short answer, or longer note keeps those choices and adds one button that opens a form. Several facts use one form with 1–5 labeled fields. A pick writes `Choice:` on the message, clears the answer buttons, keeps Change model, shows typing, and continues the session from that choice. An empty completion on that call is sent again on the same `provider/model`, up to three times. If it still fails, the error includes Try again, which repeats that choice. The `plan` skill attaches that file on the answer turn. If the model replies in prose, the same attempt asks once for the plan tool. A turn that attaches the file does not show choice buttons. To request changes, reply directly to the message with the finished plan. The bot reads that version and attaches a revised Markdown file. `/plan` is not a prefix command. Prefix commands, wake names, and other messages stay on the normal chat path.
 
@@ -72,6 +79,11 @@ Commands in `handle_command`:
 | `help` | List commands, wake names, and memory phrases |
 | `ask <text>` | Chat with the requester's verified reply context |
 | `new` | `conversation_reset` for this guild, channel, and user |
+| `rag add` | Publish one attached server document or replace the exact filename |
+| `rag list` | List this guild's published filenames |
+| `rag status` | Check keyword and embedding index readiness |
+| `rag reindex` | Rebuild the current server's indexes |
+| `rag remove <filename>` | Remove the named server document |
 | `summarize [1-100]` | Summarize the requester's messages to KnownSphere, default 10 |
 | `actions [1-100]` | Find explicit action items in those messages, default 30 |
 | `decisions [1-100]` | Find decisions and open questions in those messages, default 30 |
@@ -97,7 +109,7 @@ Plan continuations, earlier questions loaded by button ID, Markdown revisions an
 2. `memory_context` for this guild, user, and channel. When memory is on and no history override is passed, stored requester-only history is included (at most 10 messages).
 3. Saved preferences as a user message labeled untrusted data, when memory is on and any field is set.
 4. Memory-router notes, when present.
-5. The member prompt.
+5. For a typed guild or forum request, any [server document results](#server-documents) as untrusted data, then the unchanged member prompt.
 6. Up to four model rounds with `chat_tools`. Each round may contain at most four tool calls. Tool errors are returned to the model as `{"error":...}`. When the model calls `channel_context`, the parent replaces the arguments with the facts resolved for this turn. A finished answer that used `weather` and omitted the word `open-meteo` gets an Open-Meteo line appended.
 7. `retry_in_order` runs the attempts for this call. A chat answer passes one `provider/model` label, so `pinned_attempt` makes a single call. An empty completion is tried again on that same pair, up to three times. If a tool already attached choices, a chart, or a file, that result is sent without a caption. If the pair is still empty, the same model is tried on the next endpoint that lists it. A bare model name, used by the memory router and forum titles, still walks `EndpointSet::attempts`: the preferred model on each endpoint that lists it, then the other configured models, at most four attempts. `FALLBACK_MODEL`, set to `provider/model`, replaces that other-model walk with that one pair. Transport failures, HTTP errors, empty completions, and tool-loop failures try the next attempt when more than one was listed. Chat tools are read-only, so a failed attempt starts again from the original messages. If the stored label is no longer configured, the bot logs that and uses only the first default attempt.
 
@@ -114,6 +126,22 @@ Review requests can use `quiz_action` in addressed guild chat and eligible forum
 For typed replies, the model checks the latest message and matching question prompts before the bot saves any numbered answers. Unrelated messages return to chat. Hint requests preserve earlier answers. The host sends the exact issued questions and private rubric to the grading model only when all answers are in or the learner requests a partial grade. It records a rendered quiz reply before sending it to Discord. The retry reaction replays that reply, and Change model applies to the next turn.
 
 Reports do not use tools or memory. `GuildChat::report_input` selects up to the requested number of the member's own messages directed at KnownSphere from the 100 channel messages before the command. It verifies replies using Discord's embedded target or the same page of history. It strips mentions, clips each message to 600 characters and sends up to 16,000 characters of `{author, content, source_url}` JSON lines, oldest first. Only eligible messages count toward a length-limit notice. An empty selection skips the model. The report uses the chat's stored `provider/model`, or the Change model pick for that report, otherwise the default pair, as a single attempt. It does not write the lock file. The reply ends with `provider/model`.
+
+## Server documents
+
+[Operator guide](docs/rag.md). The MCP child owns one `rag::Store`. Direct admin commands and explicit Data Leviathan additions outside eligible forum threads reach the private `knowsphere/documents` method. The handler verifies the current Discord guild and member records for owner or Administrator permission before any management action. A failed permission lookup denies the command. Management is absent from both model catalogs.
+
+The child stores a JSON object per guild in `.knownsphere_rag/<guild_id>.json`. Each filename maps to its UTF-8 text, Discord channel and message IDs, and a `note` flag that defaults to false on legacy rows. A typed entry uses `qa-<message_id>.md`. Each server can have 16 uploads and 64 typed notes. A note is limited to 4,096 characters and 32 passages. Identical typed notes reuse their first source. Only the host supplies those IDs. Filenames are keys and never form disk paths. The service rebuilds in-memory indexes on first access and evicts idle guilds using recency, a 16-guild target and a 256 MiB estimated allocation budget. A per-guild lock protects reads and writes. Publication becomes visible after the temporary file is renamed.
+
+For a direct question, `answer_leviathan` calls the scoped `data-leviathan` tool with just the question and sends its results to `run_chat`. Only `data-leviathan`, `rag_sources` and `rag_read` are offered and accepted at dispatch. This path bypasses the memory router, history, attachment context, plan and quiz handling. The host requires a valid marker from the current attempt or returns a missing-evidence message. The agent cannot publish through these tools. A direct addition uses only the latest typed payload or one validated attachment on that message. Retries, forwards, webhooks and eligible forum threads cannot publish. The `data-leviathan list` request uses the read-only source catalog.
+
+For ordinary chat, after classifying any active quiz turn, the parent passes the latest typed chat text in `ChatScope::knowledge_query` to the same scoped `rag_search` used by the model. Quiz submissions skip retrieval. The index maps words in filenames and passages to their occurrences. BM25 ranks matches within that guild. Paragraphs and long lines split into bodies of at most 1,000 characters. Short Markdown headings, lines beginning with `Q:` or `Question:`, or a CSV header can add up to 200 characters. The parent passes up to three distinct excerpts as untrusted JSON before the latest message. `DocumentLookup` reuses this initial result through retries. Follow-up searches belong only to the attempt that requested them.
+
+When configured, two background workers build normalized embeddings in batches of 16. The child saves a binary cache per upload, bound to the endpoint, model, filename, upload ID and passage text. Jobs release the guild lock for HTTP and check their identity before saving. Search combines up to 24 candidates per ranking with reciprocal rank fusion. Missing, incompatible or unavailable vectors leave keyword search operational. Document reads have a three-second total budget including queue time.
+
+Servers that have never published documents receive no automatic document message. After the first publication, an empty result tells the model it has no current evidence from documents. This also applies after the last removal, when previous answers might still mention old material. A typed guild or forum turn allows four follow-up calls and up to twelve distinct passages per attempt. The host validates scope, supplies `guild_id` and collects evidence only from the current attempt. The memory router, grading, reports, titles, scheduled deliveries and button-only turns have no document tools.
+
+The host resolves markers like `[[doc:K1]]` to `[K1]` with a filename, line range and link to the original upload message. Repeated reads of the same version and passage keep the same citation ID. If the model omits citations, up to three passages may appear as related documents when they share a word with the answer beyond the question. Retrieval runs independently of member memory and leaves the stored user prompt unchanged. The final answer can contain document facts and links.
 
 ## Memory router
 
@@ -171,6 +199,10 @@ Preference limits:
 | `weather` | Open-Meteo geocoding and forecast | City required. Optional `day` (`today`, `tomorrow`, or `YYYY-MM-DD`) and `hour` (0–23, requires `day`). Seven daily rows. Clothing notes and a planning note. Not an official warning. |
 | `quote` | `https://dumbapis.com/quote` or `/daily/quote` | `kind` is `random` (default) or `daily`. No topic filter. Text capped at 800 characters. |
 | `current_time` | Local clock | UTC RFC 3339, unix seconds, and a Discord `<t:unix:F>` timestamp. |
+| `data-leviathan` | Community Q&A | The same scoped search as `rag_search`, used directly on named requests. |
+| `rag_search` | Published guild documents | Required query, optional exact filename and a limit of 1–5 hits. Defaults to three. |
+| `rag_sources` | Published guild documents | Filenames, Q&A titles, version IDs, links and passage counts. |
+| `rag_read` | Published guild documents | Current source ID and a one-based passage number. Returns 1–3 consecutive passages. |
 | `calculate` | `calculator::evaluate` | `+ - * /`, parentheses, decimals, scientific notation, leading signs, and postfix factorial `!`. Length 1–200. Rejects non-finite results, division by zero, and factorial of a negative integer. |
 | `plot` | Matplotlib PNG in the Docker image | `kind` is `line` (default), `bar`, or `scatter`. One to three series (a bar chart takes one), each 1–30 finite points. Or an expression in `x` with `x_min` and `x_max`, sampled 2–30 times (default 21). `x!` is factorial, extended with the gamma function between integers. Python only receives the sampled points. The bot attaches `plot.png` and the model writes a caption. Without `python3` and matplotlib the tool returns "The chart renderer is unavailable." |
 | `roll_dice` | `OsRng` | `count` 1–20 (default 1), `sides` 2–1000 (default 6), `modifier` −1000..1000 (default 0). |
@@ -214,7 +246,7 @@ Operator steps live in `docs/forum-chat.md`. Runtime behavior:
 - `selected_model` walks that tag order against the post's applied tags. Several model tags resolve to the earliest one. No model tag selects the default `provider/model`, and the bot adds that tag when the post has fewer than five applied tags. The first answer calls only that selected pair and stores it under `forum:{thread}` in `.knownsphere_model_locks.json`. Later comments use the stored pair and leave the post's tags as they are. Change model replaces the stored pair. The memory router and titles still use the default model's attempt list (`attempts()`, a bare name). A bare model name still walks every endpoint that lists it, then the same fallback. `FALLBACK_MODEL` replaces that other-model walk with its `provider/model` pair.
 - A thread is eligible when it is a public thread under the configured forum and its snowflake timestamp is at least `activated_at_ms`. The timestamp is `(id >> 22) + 1_420_070_400_000`.
 - `.knownsphere_forum_state.json` stores `forum_id`, `activated_at_ms`, `titled_threads` and `paused_threads`. Older files default to no pauses. The same forum id retains the activation time, titles and pauses across restarts. A different forum id starts a new cutoff with both sets empty. Posts older than the cutoff are never enrolled.
-- The opening post gets an automatic answer. For a new comment, `open_forum_turn` checks the audience under the thread lock before cooldown, typing, quiz or memory access, attachment downloads and answer generation. A mention of KnownSphere, a direct reply to it or a configured wake name resumes the thread. Other comments in a paused thread are silent. Authorized controls, retries and model changes still work without clearing the pause.
+- The opening post gets an automatic answer. For a new comment, `open_forum_turn` checks the audience under the thread lock before cooldown, typing, quiz or memory access, attachment downloads and answer generation. A mention of KnownSphere, a direct reply to it, a configured wake name or a direct Data Leviathan request resumes the thread. Other comments in a paused thread are silent. Authorized controls, retries and model changes still work without clearing the pause.
 - A direct reply to another human or a leading mention of another member triggers a pause before the starter and history lookups. This includes sticker-only replies. Self-replies, other bots and role mentions do not trigger it. System events such as pin notifications cannot pause or resume a thread.
 - For unclear text, `classification_input` looks for another human among the five preceding text messages, excluding other bots and operational replies. Only then does the first default model receive a single check with the latest message and that window in chronological order, clipped to 1,000 characters per message. The check has a three-second total timeout, no retry, no tools, no memory and no attachments. Only `MEMBER_CHAT` pauses the thread. `BOT_REQUEST`, invalid output and failures continue to the normal answer path.
 - The transition into a pause records the thread id and attempts one 😡 reaction without text. Failure to react is logged and leaves the pause in place. Resuming keeps the selected model and rebuilds the usual shared context, including visible messages exchanged during the pause. The bot answers only the new request.
@@ -246,6 +278,9 @@ Operator steps live in `docs/forum-chat.md`. Runtime behavior:
 | `FORUM_MODELS` | no | only the default model tag |
 | `CONVERSATION_STORE_PATH` | no | `.knownsphere_conversations.json` (MCP child) |
 | `MEMORY_STORE_PATH` | no | `.knownsphere_memories.json` (MCP child) |
+| `RAG_EMBEDDING_URL` | no | Unset disables embeddings. Set the full local endpoint URL and a model together. |
+| `RAG_EMBEDDING_MODEL` | no | Local embedding model name, unset by default |
+| `RAG_MIN_SIMILARITY` | no | `0.60` minimum cosine similarity, above 0 and at most 1 |
 
 `endpoints.json`, or the file named by `ENDPOINTS_CONFIG`, lists ordered endpoints. `endpoints.example.json` is the shape. Each endpoint has `name`, `base_url`, `models`, and exactly one of `api_key` or `api_key_env`. Names are 1–40 letters, digits, dots, underscores, or hyphens. Model ids are 1–128 visible ASCII characters without spaces. At most 8 endpoints and 64 models each. A base URL that already ends in `/chat/completions` is used as-is. Any other base gains that suffix. The API key is sent as a bearer token. When `OPENAI_MODEL` is set, that model must be listed and becomes the default. When the file is absent, one endpoint is built from the `OPENAI_*` variables, and its provider name is `OPENAI_PROVIDER` or the host label (`api.openai.com` becomes `openai`). Each forum model must be listed on some endpoint. Its tag is `provider/model`, shortened to at most 20 characters. A chat answer calls one `provider/model` and does not walk other endpoints. A bare model name still continues on the endpoint named `openai`, then that endpoint's other models. `FALLBACK_MODEL` must be a listed `provider/model` pair and replaces those other models. In Docker the working directory is `/data`, so the file on the volume is picked up there.
 
@@ -271,4 +306,4 @@ The member who requested a retouch can reply directly to the result with `export
 
 `.github/workflows/build.yml` on `main` runs fmt, clippy (`-D warnings`), and `cargo test --locked`. Pushes also build Windows and macOS release artifacts and push `ghcr.io/<repo>:main` and `:sha-<commit>`.
 
-Git ignores `.env`, `endpoints.json`, the three `.knownsphere_*.json` files, `*.json.tmp`, and `target/`.
+Git ignores `.env`, `endpoints.json`, the bot's JSON state files, `.knownsphere_rag/`, `*.json.tmp`, and `target/`.

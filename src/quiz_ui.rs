@@ -559,6 +559,7 @@ impl Handler {
         }
         let turn = quiz::Turn::new(interaction, context, "");
         let scope = ChatScope {
+            knowledge_query: None,
             quiz: Some(&turn),
             questions: &[],
             guild,

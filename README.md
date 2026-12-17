@@ -73,6 +73,11 @@ The default prefix is `!knowsphere`. A message that is only the prefix shows hel
 | `!knowsphere summarize [1-100]` | Summarize recent user messages. Default 10 |
 | `!knowsphere actions [1-100]` | List explicit action items. Default 30 |
 | `!knowsphere decisions [1-100]` | List decisions and open questions. Default 30 |
+| `!knowsphere rag add` | Admins can attach one file to publish it for the entire server. Reusing the exact filename replaces it. |
+| `!knowsphere rag list` | List the server's published filenames (admins only) |
+| `!knowsphere rag status` | Check document counts, search mode and embedding progress (admins only) |
+| `!knowsphere rag reindex` | Rebuild search indexes from the saved files (admins only) |
+| `!knowsphere rag remove <filename>` | Remove one document from future searches (admins only) |
 | `!knowsphere help` | Show help in the channel |
 
 These also start a chat:
@@ -80,6 +85,7 @@ These also start a chat:
 - A mention of the bot.
 - A reply to one of the bot's messages.
 - A message that starts with a wake name, optionally after `hey`, `hi`, `hello`, `yo`, `ê`, `này`, or `alo`. Matching ignores case. `TransGPT, what should I wear?` works. `I called TransGPT yesterday` does not.
+- A direct [Data Leviathan](#server-documents) request, such as `Data Leviathan, how do I join?`, works without a bot mention.
 
 You can ask in another channel or forum thread while KnownSphere is still answering you. The 8-second cooldown applies separately to each member in each channel or thread. In a text channel, KnownSphere handles your requests in order while other members can chat at the same time. Everyone in a forum thread shares one conversation, so the bot answers comments in order.
 
@@ -88,6 +94,33 @@ Long answers are split into messages of at most 1900 characters. The bot replies
 `summarize`, `actions`, and `decisions` read earlier messages in the channel. They cite Discord message links and skip bot messages.
 
 Outside forum threads, the first question uses `OPENAI_MODEL`. Later questions in that chat stay on that model. Change model picks another configured model and keeps it. `new` clears that choice.
+
+## Server documents
+
+**Data Leviathan** is the server's shared Q&A library. Save a recurring answer once and let members look it up in chat or a forum post. Only the server owner and members with **Administrator** permission can publish, replace or remove entries. There are no personal libraries.
+
+| Who | Example | Result |
+| --- | --- | --- |
+| Admin | `Add to Data Leviathan: The Lantern group meets on Fridays in room 304.` | Publishes a shared note in a regular channel |
+| Admin | `Add this to Data Leviathan` with one supported file | Publishes the file or replaces the exact filename |
+| Member | `Data Leviathan, where does the Lantern group meet?` | Looks for a cited answer using this server's library only |
+| Member | `Find the Lantern schedule in Data Leviathan` or `data-leviathan find Lantern schedule` | Runs the same search without a bot mention |
+| Member | `data-leviathan list` | Lists the current sources and typed Q&A titles |
+
+Local keyword search works without an extra service or key. For matches across different wording, an operator can [enable local embeddings](docs/rag.md#optional-local-embeddings). For a larger FAQ, [start with several Q&A pairs in one file](docs/rag.md#community-qa).
+
+1. Put the facts you want to share in a UTF-8 `.md`, `.markdown`, `.txt`, or `.csv` file. For example, put `The Lantern group meets on Fridays in room 304.` in `events.md`.
+2. In a regular guild channel, attach the file to **the same message** as `!knowsphere rag add`. Wait for the publication confirmation. Use your configured prefix if you changed it.
+3. Ask `KnownSphere, where does the Lantern group meet?` in chat or an active forum post. The reply can cite `events.md` with a line number and a link to the upload message. Use specific words from the document for best results.
+4. To update the information, publish the same filename again. To stop retrieving it, send `!knowsphere rag remove events.md`. Use `!knowsphere rag list` to check the exact filename, including capitalization.
+
+**Publish only material everyone in the server may read.** Even a file added in a private channel can inform replies throughout the server. The link still requires access to the original message. Ordinary attachments and chat messages are never automatically added. Deleting the Discord upload does not delete the indexed copy. Removing a document leaves earlier replies and chat history in place.
+
+Each server can publish up to 16 files and 64 separate typed notes. Each file can be up to 256 KiB and 1,024 passages. Filenames can contain up to 80 letters, digits, spaces, dots, underscores, hyphens and parentheses. Use short headings, separate topics with blank lines, and include column names on the first line of a CSV.
+
+The bot automatically searches the latest typed question and supplies up to three matching passages to the selected chat model. The model can then list published sources, narrow a search or read neighboring passages. Members can ask “What files are available?” or “What does the next section of events.md say?” The bot asks the model to cite the evidence and say when it cannot verify a server-specific answer. These tools work with member memory turned off.
+
+Files persist in `.knownsphere_rag/<guild_id>.json` under the working directory, on the existing `/data` volume in Docker. See the [RAG operator guide](docs/rag.md) for setup, troubleshooting and data handling.
 
 ## What it can look up
 
@@ -106,6 +139,10 @@ The chat model can call these tools. It is instructed to use them for live facts
 | Background facts | `search_encyclopedia` | [English Wikipedia](https://en.wikipedia.org/) |
 | One current fact, such as a headline, release, or price | `web_search` | OpenAI web search on the chat endpoint answering that turn |
 | A research question, a comparison, or more than one current fact | `research` | Two of those web searches on the same endpoint |
+| A community FAQ answer | `data-leviathan` | This server's published notes and documents |
+| Facts from this server's files | `rag_search` | Ranked passages, optionally filtered by exact filename |
+| Available server documents | `rag_sources` | Filenames, Q&A titles, current source IDs and passage counts |
+| The surrounding text in one file | `rag_read` | Up to three consecutive passages from a current upload |
 | Which channel this is | `channel_context` | The Discord channel the bot is answering in |
 
 A research question runs both searches together. The reply cites the links. An endpoint without web search says so instead of guessing. One reply uses either one `web_search` or one `research`.

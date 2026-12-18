@@ -42,7 +42,9 @@ The server owner or an administrator can [publish for the whole server](../READM
 
 Ordinary attachments stay in the thread's context. To publish a file from an earlier message, attach it again with the request. Use prefix commands such as `!knowsphere rag remove` outside eligible forum threads.
 
-When KnownSphere answers a typed forum question, it automatically searches using only the latest typed text. The model can then use `rag_sources`, `rag_search` and `rag_read` to locate or expand relevant passages in that server. Members can ask for filenames and see answers even when they cannot open the original upload channel. Citation links still require access to that channel. See the [RAG operator guide](rag.md) for optional local embeddings and data handling.
+For an ordinary forum question, ask about the server explicitly, for example `What are this server's rules?` or `Nội quy server mình là gì?`. KnownSphere checks each comment separately. A previous discussion about rules or an attached file cannot turn on document search for a new request to retouch a photo. To continue a lookup, include the server or Data Leviathan in the new question.
+
+Members can see answers even when they cannot open the original upload channel. Citation links still require access to that channel. See the [RAG operator guide](rag.md) for optional local embeddings and data handling.
 
 ## Practice quizzes and review sheets
 

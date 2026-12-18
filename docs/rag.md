@@ -62,9 +62,9 @@ The west entrance has bicycle parking.
 ```
 
 1. Wait for the publication confirmation. Check for `guide.md` with `data-leviathan list`.
-2. Ask “KnownSphere, where does the Lantern club meet?” Look for room 304, a filename, a line reference and a link to the upload.
-3. Ask “What does the next passage in guide.md say about parking?” The model can read the surrounding text.
-4. Ask about a detail the file omits, such as the club fee. The model is instructed to acknowledge missing evidence.
+2. Ask “Data Leviathan, where does the Lantern club meet?” Look for room 304, a filename, a line reference and a link to the upload.
+3. Ask “KnownSphere, what does this server's guide.md say about parking?” The model can read the surrounding text.
+4. Ask “Data Leviathan, what is the club fee?” The bot should report that it cannot verify an answer.
 5. Publish a revised copy to update it, or use `!knowsphere rag remove guide.md` to remove the example.
 
 ### File limits
@@ -75,7 +75,11 @@ Use descriptive filenames and short headings. Separate topics with blank lines. 
 
 ## How answers use the tools
 
-For a typed chat or forum turn, the bot automatically searches the latest question and supplies up to three relevant passages to the selected chat model. During an active quiz, the bot first distinguishes quiz submissions from ordinary chat. Submissions skip retrieval. The model can use these read-only tools for follow-up questions and more precise lookups.
+KnownSphere checks the latest typed question for an explicit reference to this server or Data Leviathan before searching. In chat, use a normal way of addressing the bot, such as `KnownSphere, what are this server's rules?`. In an active forum thread, `Nội quy server mình là gì?` works on its own. Repeat the server reference on follow-ups or use `Data Leviathan, …` for a library-only answer.
+
+Earlier messages and attachment contents cannot enable a lookup. A general request such as `Retouch this photo` skips keyword search and query embeddings, and the model receives no document tools or new passages. A matching word in a published rule is insufficient. Quiz submissions also skip retrieval.
+
+On eligible questions, the bot supplies up to three initial passages to the selected chat model. The model can use these read-only tools for more precise lookups.
 
 | Tool | Model arguments | Result |
 | --- | --- | --- |

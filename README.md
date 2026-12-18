@@ -112,14 +112,16 @@ Local keyword search works without an extra service or key. For matches across d
 
 1. Put the facts you want to share in a UTF-8 `.md`, `.markdown`, `.txt`, or `.csv` file. For example, put `The Lantern group meets on Fridays in room 304.` in `events.md`.
 2. In chat or a forum thread, attach the file to **the same message** as `Add this to Data Leviathan`. Wait for the publication confirmation. Outside eligible forum threads, `!knowsphere rag add` also works.
-3. Ask `KnownSphere, where does the Lantern group meet?` in chat or an active forum post. The reply can cite `events.md` with a line number and a link to the upload message. Use specific words from the document for best results.
+3. Ask `Data Leviathan, where does the Lantern group meet?` in chat or an active forum post. The reply can cite `events.md` with a line number and a link to the upload message. Use specific words from the document for best results.
 4. To update the information, publish the same filename again. To remove it, use `!knowsphere rag list` and `!knowsphere rag remove events.md` outside eligible forum threads. Match the exact filename and use your configured prefix.
 
 **Publish only material everyone in the server may read.** Even a file added in a private channel can inform replies throughout the server. The link still requires access to the original message. Ordinary attachments and chat messages are never automatically added. Deleting the Discord upload does not delete the indexed copy. Removing a document leaves earlier replies and chat history in place.
 
 Each server can publish up to 16 files and 64 separate typed notes. Each file can be up to 256 KiB and 1,024 passages. Filenames can contain up to 80 letters, digits, spaces, dots, underscores, hyphens and parentheses. Use short headings, separate topics with blank lines, and include column names on the first line of a CSV.
 
-The bot automatically searches the latest typed question and supplies up to three matching passages to the selected chat model. The model can then list published sources, narrow a search or read neighboring passages. Members can ask “What files are available?” or “What does the next section of events.md say?” The bot asks the model to cite the evidence and say when it cannot verify a server-specific answer. These tools work with member memory turned off.
+**Ask about this server explicitly** to use the library during normal chat. Try `KnownSphere, what are this server's rules?` or `KnownSphere, nội quy server mình là gì?`. To search just the library, use `Data Leviathan, where does the Lantern group meet?`. Include the server or library in follow-up questions too.
+
+KnownSphere checks the latest typed request in chat and forum threads. An ordinary question or photo retouch skips document search, even if a published file uses the same words. For a server question, the model can read up to three initial passages, search for more details and cite the original messages. These tools work with member memory turned off.
 
 Files persist in `.knownsphere_rag/<guild_id>.json` under the working directory, on the existing `/data` volume in Docker. See the [RAG operator guide](docs/rag.md) for setup, troubleshooting and data handling.
 

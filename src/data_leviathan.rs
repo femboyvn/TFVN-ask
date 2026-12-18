@@ -35,6 +35,97 @@ pub fn allows_tool(name: &str) -> bool {
     )
 }
 
+fn name_regex() -> &'static Regex {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    NAME.get_or_init(|| Regex::new(r"(?i)\b(?:(?:the|my)\s+)?data(?:[ \t]+|-)leviathan\b").unwrap())
+}
+
+/// Direct skill commands are parsed separately. In normal chat, sharing a word
+/// with a document is never enough to request a search.
+pub fn is_server_question(text: &str) -> bool {
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    static BREAK: OnceLock<Regex> = OnceLock::new();
+
+    // Ignore Discord quotes, code and quoted examples in the member's own text.
+    let quoted = QUOTED.get_or_init(|| {
+        Regex::new(r#"(?ms)^\s*>>>.*|^\s*>[^\n]*|```.*?(?:```|\z)|`[^`\n]*`|"[^"\n]*"|“[^”\n]*”"#)
+            .unwrap()
+    });
+    // Keep the question and its subject together. A previous statement about
+    // the rules should not turn a new question into a server lookup.
+    let sentences = BREAK.get_or_init(|| Regex::new(r"[.!?]\s+|\n+").unwrap());
+    sentences
+        .split(&quoted.replace_all(text, " "))
+        .any(asks_about_server)
+}
+
+fn asks_about_server(sentence: &str) -> bool {
+    static TOPIC: OnceLock<Regex> = OnceLock::new();
+    static SCOPE: OnceLock<Regex> = OnceLock::new();
+    static ASK: OnceLock<Regex> = OnceLock::new();
+    static TECHNICAL: OnceLock<Regex> = OnceLock::new();
+    let text = sentence.trim().trim_end_matches(['.', '!', '?']).trim_end();
+    let topic = TOPIC.get_or_init(|| {
+        Regex::new(r"(?ix)\b(?:
+            (?:(?:the|this|our)\s+)?(?:server|guild)(?:['’]s)?\s+
+            (?:rules?|guidelines?|polic(?:y|ies)|faq|documents?|files?|roles?|channels?|events?|schedule)
+            |(?:rules|guidelines|policies|roles|channels|events)\s+
+                (?:of|for|on|in)\s+(?:the|this|our)\s+server
+            |(?:nội\s+quy|noi\s+quy|quy\s+định|quy\s+dinh|luật|luat|lịch\s+sự\s+kiện)
+                (?:\s+(?:của|cua))?\s+(?:server|máy\s+chủ|may\s+chu)(?:\s+(?:này|nay|mình|minh))?
+            |server\s+(?:có\s+)?(?:quy\s+định|nội\s+quy|cho\s+phép)
+        )\b").unwrap()
+    });
+    let topic = topic.find(text);
+    if topic.is_some_and(|m| m.as_str() == text) {
+        return true;
+    }
+
+    let scope = SCOPE.get_or_init(|| {
+        Regex::new(
+            r"(?ix)\b(?:
+            (?:this|our)\s+(?:discord|server|community|guild)
+            |(?:server|discord|máy\s+chủ|may\s+chu|cộng\s+đồng|cong\s+dong)
+                \s+(?:(?:của|cua)\s+)?(?:này|nay|mình|minh|chúng\s+ta|chung\s+ta)
+        )\b",
+        )
+        .unwrap()
+    });
+    let named = name_regex().is_match(text);
+    if !named && topic.is_none() && !scope.is_match(text) {
+        return false;
+    }
+    // A technical server is a common subject of programming questions.
+    let technical = TECHNICAL.get_or_init(|| {
+        Regex::new(
+            r"(?ix)\b(?:
+            (?:web|https?|sql|database|linux|ssh|mail|proxy|dns|game|minecraft)\s+server
+            |(?:ssh|connect|deploy)\s+to\s+(?:this|our)\s+server
+            |(?:configure|install|restart|reboot|debug|host|set\s+up)\s+(?:this|our)\s+server
+        )\b",
+        )
+        .unwrap()
+    });
+    if !named && technical.is_match(text) {
+        return false;
+    }
+    let ask = ASK.get_or_init(|| {
+        Regex::new(
+            r"(?ix)
+            (?:^|[,.!?]\s*|<@!?\d+>\s*)(?:is|are|does|do|(?-i:[aA]i))\b
+            |\b(?:
+                who|what|where|when|why|which|how|(?:can|may|do|should)\s+(?:i|we)
+                |tell|show|check|find|search|explain|list|summarize|look\s+up
+                |gì|gi|đâu|dau|nào|nao|sao|bao\s+(?:giờ|gio|lâu|lau|nhiêu|nhieu)
+                |có\s+được|được\s+phép|có\s+cho\s+phép
+                |tìm|tim|tra\s+cứu|xem|giải\s+thích|cho\s+(?:mình|tôi)\s+biết
+            )\b",
+        )
+        .unwrap()
+    });
+    ask.is_match(text)
+}
+
 pub fn sources(value: &serde_json::Value) -> String {
     let mut names = Vec::new();
     if let Some(sources) = value["sources"].as_array() {
@@ -83,7 +174,6 @@ pub fn request<'a>(
 }
 
 pub fn parse(text: &str) -> Option<Request<'_>> {
-    static NAME: OnceLock<Regex> = OnceLock::new();
     static ACTION: OnceLock<Regex> = OnceLock::new();
     static TARGET: OnceLock<Regex> = OnceLock::new();
     static POLITE: OnceLock<Regex> = OnceLock::new();
@@ -92,9 +182,7 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
     static USE: OnceLock<Regex> = OnceLock::new();
 
     let text = text.trim();
-    let name = NAME
-        .get_or_init(|| Regex::new(r"(?i)\b(?:(?:the|my)\s+)?data(?:[ \t]+|-)leviathan\b").unwrap())
-        .find(text)?;
+    let name = name_regex().find(text)?;
     let before = text[..name.start()].trim();
     let after = text[name.end()..].trim();
     let first = matches!(before, "" | "/" | "$") || before.eq_ignore_ascii_case("use");
@@ -282,7 +370,65 @@ fn body(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, Request::*};
+    use super::{is_server_question, parse, Request::*};
+
+    #[test]
+    fn community_questions_need_an_explicit_server_or_library_reference() {
+        for text in [
+            "What are the server rules?",
+            "What are the rules of the server?",
+            "Server guidelines",
+            "This server's rules?",
+            "Rules of this server?",
+            "Can I share retouched photos on this Discord server?",
+            "Where can I advertise in our community?",
+            "Show me this server’s published files",
+            "What does Data Leviathan say about verification?",
+            "What does the server FAQ say about age limits?",
+            "Nội quy server mình là gì?",
+            "Nội quy server mình?",
+            "Server có quy định gì về hình ảnh?",
+            "Quy định của máy chủ",
+            "Cho mình biết lịch sự kiện của server",
+            "Đăng ảnh ở server này có được không?",
+            "Server mình có kênh nào cho newbie?",
+            "Noi quy server la gi?",
+            "Tìm lịch họp trong Data Leviathan",
+            "> Retouch this image\nWho moderates this server?",
+        ] {
+            assert!(is_server_question(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn general_questions_and_creative_requests_do_not_open_the_library() {
+        for text in [
+            "Can you retouch an image?",
+            "Chỉnh lại ảnh này cho tôi được không?",
+            "Retouch this photo for our server banner",
+            "Make an AI image for this server",
+            "Chỉnh ảnh cho server mình được không?",
+            "This is my picture for our server. Please brighten it.",
+            "I updated the server rules yesterday.",
+            "I read the server rules. How do I retouch a photo?",
+            "Tôi đã đọc nội quy server. Chỉnh màu ảnh này thế nào?",
+            "Data Leviathan is a project.",
+            "When is the next meetup?",
+            "What are the rules of chess?",
+            "How do I configure a web server?",
+            "How do I create a Discord server?",
+            "How do I connect to this server over SSH?",
+            "Tell me how to copy web server files",
+            "Cách cài đặt máy chủ Linux?",
+            "What files are available?",
+            "Translate “What are the server rules?”",
+            "> Nội quy server mình là gì?\nChỉnh lại ảnh này.",
+            "```text\nWhat are this server's rules?\n```\nCount the words.",
+            "Explain what `server rules` means.",
+        ] {
+            assert!(!is_server_question(text), "{text}");
+        }
+    }
 
     #[test]
     fn named_requests_keep_only_the_question_or_the_members_supplied_content() {

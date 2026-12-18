@@ -1,5 +1,6 @@
 //! Server-wide documents and Q&A notes published by Discord administrators.
 
+use crate::data_leviathan::Topic;
 use crate::storage::{read_json, save_json};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -111,11 +112,14 @@ impl Document {
     }
 
     fn mark_note(&mut self, name: &str) -> Result<(), String> {
-        if name != note_name(self.message_id)
-            || self.text.chars().count() > MAX_NOTE_CHARS
-            || self.index.passages.len() > MAX_NOTE_PASSAGES
-        {
+        if name != note_name(self.message_id) || self.text.chars().count() > MAX_NOTE_CHARS {
             return Err("Use a shorter note or attach a Markdown, text or CSV file.".into());
+        }
+        if self.index.passages.len() > MAX_NOTE_PASSAGES {
+            self.index = index_sections(name, &self.text, false)?;
+            if self.index.passages.len() > MAX_NOTE_PASSAGES {
+                return Err("Use a shorter note or attach a Markdown, text or CSV file.".into());
+            }
         }
         self.note = true;
         Ok(())
@@ -201,6 +205,18 @@ fn faq_question(line: &str) -> Option<&str> {
 }
 
 fn build_index(name: &str, text: &str) -> Result<Index, String> {
+    // Existing uploads close to the passage limit must still load after an upgrade.
+    index_sections(name, text, true).or_else(|_| index_sections(name, text, false))
+}
+
+fn numbered_item() -> &'static Regex {
+    static NUMBERED: OnceLock<Regex> = OnceLock::new();
+    NUMBERED.get_or_init(|| {
+        Regex::new(r"(?i)^(?:#{1,6}\s+)?(?:[-*]\s+)?\**(?:(?:mục|điều|rule)\s+)?#?([0-9]{1,4})\**[.:)]\**(?:\s|$)").unwrap()
+    })
+}
+
+fn index_sections(name: &str, text: &str, split_numbered: bool) -> Result<Index, String> {
     let (title, extension) = name.rsplit_once('.').ok_or("Missing file extension.")?;
     let csv = extension.eq_ignore_ascii_case("csv");
     let markdown = !csv && !extension.eq_ignore_ascii_case("txt");
@@ -227,7 +243,8 @@ fn build_index(name: &str, text: &str) -> Result<Index, String> {
             && (question
                 || (csv && i == 0)
                 || (markdown && (1..=6).contains(&depth) && content.starts_with(' ')));
-        if line.is_empty() || header || count + chars + 1 > BODY_CHARS {
+        let new_item = split_numbered && !csv && !body.is_empty() && numbered_item().is_match(line);
+        if line.is_empty() || header || new_item || count + chars + 1 > BODY_CHARS {
             index.add(title, start, &heading, &body)?;
             body.clear();
             count = 0;
@@ -357,14 +374,17 @@ pub struct Evidence {
     pub guild: u64,
     pub hits: Vec<Hit>,
     calls: usize,
+    topic: Topic,
 }
 
 impl Evidence {
-    pub fn new(guild: u64, hits: Vec<Hit>) -> Self {
+    pub fn new(guild: u64, mut hits: Vec<Hit>, topic: Topic) -> Self {
+        hits.retain(|hit| topic.accepts(&hit.text));
         Self {
             guild,
             hits,
             calls: 0,
+            topic,
         }
     }
 
@@ -383,7 +403,11 @@ impl Evidence {
         let results: Vec<Hit> = serde_json::from_value(value["results"].take())
             .map_err(|_| "Invalid document results.")?;
         let mut passages = Vec::new();
-        for hit in results {
+        // A follow-up search or adjacent read can return other subjects.
+        for hit in results
+            .into_iter()
+            .filter(|hit| self.topic.accepts(&hit.text))
+        {
             let id = match self.hits.iter().position(|existing| {
                 existing.source_id == hit.source_id && existing.passage == hit.passage
             }) {
@@ -402,14 +426,59 @@ impl Evidence {
         value["results"] = Value::Array(passages);
         Ok(value)
     }
+
+    pub fn cite(&self, answer: &mut String, question: &str) -> bool {
+        if self.topic.is_posting() && !self.supports_rule_numbers(answer) {
+            return false;
+        }
+        append_citations(answer, &self.hits, question)
+    }
+
+    // K1 is a passage ID, never a rule number. Check each numbered claim
+    // against its own marker before replacing markers with Discord links.
+    fn supports_rule_numbers(&self, answer: &str) -> bool {
+        static RULE: OnceLock<Regex> = OnceLock::new();
+        let rule = RULE
+            .get_or_init(|| Regex::new(r"(?i)\b(?:mục|điều|rule)\s+\**#?([0-9]{1,4})\b").unwrap());
+        let mut claims = rule
+            .captures_iter(answer)
+            .filter_map(|m| m.get(1))
+            .peekable();
+        while let Some(claim) = claims.next() {
+            let end = claims.peek().map_or(answer.len(), |next| next.start());
+            let found = citation_marker()
+                .captures_iter(&answer[claim.end()..end])
+                .any(|marker| {
+                    let Some(hit) = marker[1]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| self.hits.get(i))
+                    else {
+                        return false;
+                    };
+                    hit.text.lines().any(|line| {
+                        numbered_item()
+                            .captures(line)
+                            .is_some_and(|item| &item[1] == claim.as_str())
+                    })
+                });
+            if !found {
+                return false;
+            }
+        }
+        true
+    }
 }
 
-pub fn append_citations(answer: &mut String, hits: &[Hit], question: &str) -> bool {
+fn citation_marker() -> &'static Regex {
     static CITATION: OnceLock<Regex> = OnceLock::new();
-    let citation =
-        CITATION.get_or_init(|| Regex::new(r"\[\[doc:K([0-9]+)\]\](?:\([^\s)]*\))?").unwrap());
+    CITATION.get_or_init(|| Regex::new(r"\[\[doc:K([0-9]+)\]\](?:\([^\s)]*\))?").unwrap())
+}
+
+fn append_citations(answer: &mut String, hits: &[Hit], question: &str) -> bool {
     let mut used = BTreeSet::new();
-    let cleaned = citation.replace_all(answer, |captures: &regex::Captures<'_>| {
+    let cleaned = citation_marker().replace_all(answer, |captures: &regex::Captures<'_>| {
         match captures[1].parse::<usize>() {
             Ok(n) if (1..=hits.len()).contains(&n) => {
                 used.insert(n);
@@ -469,13 +538,21 @@ pub fn append_citations(answer: &mut String, hits: &[Hit], question: &str) -> bo
 
 #[cfg(test)]
 fn search(documents: &Documents, guild: u64, question: &str) -> Vec<Hit> {
-    ranked_hits(documents, guild, question, None, MAX_HITS)
+    ranked_hits(
+        documents,
+        guild,
+        question,
+        Topic::for_question(question),
+        None,
+        MAX_HITS,
+    )
 }
 
 fn ranked_hits(
     documents: &Documents,
     guild: u64,
     question: &str,
+    topic: Topic,
     source: Option<&str>,
     limit: usize,
 ) -> Vec<Hit> {
@@ -493,7 +570,10 @@ fn ranked_hits(
     let average = total as f64 / count as f64;
     // BM25 statistics are local to the requesting guild. Skip words absent from the index.
     let mut weights = Vec::new();
-    for term in words(question).collect::<BTreeSet<_>>() {
+    for term in words(question)
+        .chain(words(topic.synonyms()))
+        .collect::<BTreeSet<_>>()
+    {
         let frequency = documents
             .values()
             .filter_map(|doc| doc.index.postings.get(&term))
@@ -525,7 +605,7 @@ fn ranked_hits(
             }
         }
         for (id, score) in scores.into_iter().enumerate() {
-            if score > 0.0 {
+            if score > 0.0 && topic.accepts(&index.passages[id].text) {
                 candidates.push((score, name, doc, id));
             }
         }
@@ -535,10 +615,16 @@ fn ranked_hits(
         return Vec::new();
     };
     // A matching table header alone should not fill the remaining slots.
+    // A scoped rule can be much longer than a short channel direction.
+    let cutoff = if topic == Topic::AdultPosting {
+        0.0
+    } else {
+        0.4 * best
+    };
     let mut seen = BTreeSet::new();
     candidates
         .into_iter()
-        .take_while(|(score, ..)| *score >= 0.4 * best)
+        .take_while(|(score, ..)| *score >= cutoff)
         .filter(|(_, _, doc, id)| seen.insert(doc.index.passages[*id].text.as_str()))
         .take(limit)
         .map(|(_, name, doc, id)| doc.hit(guild, name, id))
@@ -917,6 +1003,37 @@ mod tests {
     }
 
     #[test]
+    fn numbered_rules_have_their_own_source_lines() {
+        let text = "# Nội quy\n8: Muốn được vào kênh NSFW thì tạo ticket.\nCần trên 18 tuổi.\n10: Trò chuyện 18+ mời vào nsfw-chat.\n15: Điều khoản khác.";
+        for file in ["server_rule.md", "policies.txt"] {
+            let docs = documents(&[(file, text)]);
+            let hits = search(&docs, 1, "ticket");
+            assert_eq!((hits[0].line, hits[0].last_line), (2, 3));
+            assert!(!hits[0].text.contains("10:"));
+            let hits = search(&docs, 1, "Trò chuyện");
+            assert_eq!((hits[0].line, hits[0].last_line), (4, 4));
+            assert!(!hits[0].text.contains("15:"));
+        }
+    }
+
+    #[test]
+    fn older_numbered_files_and_notes_still_load_at_the_passage_limit() {
+        for (name, limit, note) in [
+            ("rules.md", MAX_PASSAGES, false),
+            ("qa-7.md", MAX_NOTE_PASSAGES, true),
+        ] {
+            let text = (1..=limit + 1)
+                .map(|i| format!("{i}: item\n"))
+                .collect::<String>();
+            let saved = json!({"channel_id":2, "message_id":7, "note":note, "text":text});
+            let doc = Document::restore(name, &saved).unwrap();
+            assert!(doc.index.passages.len() <= limit);
+            assert_eq!(doc.index.passages.last().unwrap().last_line, limit + 1);
+            assert_eq!(doc.text, text);
+        }
+    }
+
+    #[test]
     fn a_community_faq_keeps_adjacent_questions_with_their_own_answers() {
         for name in ["faq.md", "faq.txt"] {
             let docs = documents(&[(name,
@@ -996,7 +1113,7 @@ mod tests {
             .join("\n\n");
         let docs = documents(&[("orchids.md", &text)]);
         let doc = &docs["orchids.md"];
-        let mut evidence = Evidence::new(1, vec![doc.hit(1, "orchids.md", 0)]);
+        let mut evidence = Evidence::new(1, vec![doc.hit(1, "orchids.md", 0)], Topic::General);
         for start in [0, 5, 10] {
             evidence.count_call().unwrap();
             let hits = (start..(start + 5).min(14))
@@ -1011,7 +1128,7 @@ mod tests {
         }
         assert_eq!(evidence.hits.len(), 12);
         assert!(evidence.count_call().is_err());
-        let mut fresh = Evidence::new(1, vec![]);
+        let mut fresh = Evidence::new(1, vec![], Topic::General);
         for _ in 0..4 {
             fresh.count_call().unwrap();
         }
@@ -1083,6 +1200,33 @@ mod tests {
         assert_eq!(hits[0].line, 1);
         assert_eq!(search(&docs, 1, "Monday")[0].line, 1);
         assert_eq!(search(&docs, 1, "Picnic")[0].line, 3);
+    }
+
+    #[test]
+    fn named_rules_need_a_citation_to_the_corresponding_item() {
+        let docs = documents(&[("rules.md", "# Server rules\n**8:** Access.\n10. Chat.")]);
+        let doc = &docs["rules.md"];
+        let evidence = Evidence::new(
+            1,
+            vec![doc.hit(1, "rules.md", 1), doc.hit(1, "rules.md", 0)],
+            Topic::Posting,
+        );
+        for (answer, ok) in [
+            ("**Mục 10** [[doc:K1]]. Mục 8 [[doc:K2]].", true),
+            ("Rule #8 [[doc:K2]].", true),
+            ("Chat here [[doc:K1]].", true),
+            ("Mục 15 [[doc:K1]].", false),
+            ("Mục 10 [[doc:K2]]. Điều 8 [[doc:K1]].", false),
+            ("Mục 10 [[doc:K0]].", false),
+            ("Mục 8 [[doc:K99]].", false),
+            ("Mục 8 chưa có nguồn.", false),
+        ] {
+            assert_eq!(
+                evidence.cite(&mut answer.to_owned(), "Where?"),
+                ok,
+                "{answer}"
+            );
+        }
     }
 
     #[test]

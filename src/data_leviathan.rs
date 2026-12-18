@@ -2,6 +2,7 @@
 
 use regex::Regex;
 use serenity::all::{Message, MessageReferenceKind};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 pub const NO_ANSWER: &str = "I couldn't verify an answer in Data Leviathan. Try a different keyword or a more specific question.";
@@ -18,6 +19,26 @@ to locate a file or rag_read to check adjacent passages. Do not use the web,
 general knowledge, old answers or memory. Cite each answer with the returned
 passage markers, exactly like [[doc:K1]]. The host adds the actual links.
 If no passage answers the question, return only NO_ANSWER."#;
+
+pub const CLARIFY_RULE: &str = r#"
+
+The member requested a citation without a clear topic. Ask which situation
+or rule they mean in their language. Do not guess a rule from chat history."#;
+
+pub const POSTING_GUIDANCE: &str = r#"
+
+This is a question about posting in a Discord channel. When asked to cite
+the rule, address the member's original posting question. Do not treat a
+previous answer as evidence. Use only the current published passages.
+Give the applicable rule number and its citation together. First explain
+where the relevant content or discussion belongs. Cite any access or age
+requirement separately. Preserve the exact age threshold and distinguish
+"over" from "at least". Never request identity documents in chat.
+Distinguish what the rule says from practical advice. An access requirement
+or a direction about discussion is not an explicit ban on posting photos.
+Do not extend a restriction on specific subjects to other content or invent
+penalties. If the rules only offer related guidance, say what remains
+unconfirmed. If none applies, return only NO_ANSWER."#;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -40,23 +61,27 @@ fn name_regex() -> &'static Regex {
     NAME.get_or_init(|| Regex::new(r"(?i)\b(?:(?:the|my)\s+)?data(?:[ \t]+|-)leviathan\b").unwrap())
 }
 
-/// Direct skill commands are parsed separately. In normal chat, sharing a word
-/// with a document is never enough to request a search.
-pub fn is_server_question(text: &str) -> bool {
+fn unquoted(text: &str) -> Cow<'_, str> {
     static QUOTED: OnceLock<Regex> = OnceLock::new();
-    static BREAK: OnceLock<Regex> = OnceLock::new();
-
     // Ignore Discord quotes, code and quoted examples in the member's own text.
     let quoted = QUOTED.get_or_init(|| {
         Regex::new(r#"(?ms)^\s*>>>.*|^\s*>[^\n]*|```.*?(?:```|\z)|`[^`\n]*`|"[^"\n]*"|“[^”\n]*”"#)
             .unwrap()
     });
-    // Keep the question and its subject together. A previous statement about
-    // the rules should not turn a new question into a server lookup.
-    let sentences = BREAK.get_or_init(|| Regex::new(r"[.!?]\s+|\n+").unwrap());
-    sentences
-        .split(&quoted.replace_all(text, " "))
-        .any(asks_about_server)
+    quoted.replace_all(text, " ")
+}
+
+fn sentences(text: &str) -> impl Iterator<Item = &str> {
+    static BREAK: OnceLock<Regex> = OnceLock::new();
+    BREAK
+        .get_or_init(|| Regex::new(r"[.!?]\s+|\n+").unwrap())
+        .split(text)
+}
+
+/// A previous statement about the rules should not turn a new question
+/// into a server lookup. Direct skill commands are parsed separately.
+pub fn is_server_question(text: &str) -> bool {
+    sentences(&unquoted(text)).any(asks_about_server)
 }
 
 fn asks_about_server(sentence: &str) -> bool {
@@ -65,6 +90,9 @@ fn asks_about_server(sentence: &str) -> bool {
     static ASK: OnceLock<Regex> = OnceLock::new();
     static TECHNICAL: OnceLock<Regex> = OnceLock::new();
     let text = sentence.trim().trim_end_matches(['.', '!', '?']).trim_end();
+    if is_posting_question(text) {
+        return true;
+    }
     let topic = TOPIC.get_or_init(|| {
         Regex::new(r"(?ix)\b(?:
             (?:(?:the|this|our)\s+)?(?:server|guild)(?:['’]s)?\s+
@@ -115,7 +143,7 @@ fn asks_about_server(sentence: &str) -> bool {
             (?:^|[,.!?]\s*|<@!?\d+>\s*)(?:is|are|does|do|(?-i:[aA]i))\b
             |\b(?:
                 who|what|where|when|why|which|how|(?:can|may|do|should)\s+(?:i|we)
-                |tell|show|check|find|search|explain|list|summarize|look\s+up
+                |tell|show|check|find|search|explain|list|summarize|look\s+up|cite|quote|trích(?:\s+dẫn)?
                 |gì|gi|đâu|dau|nào|nao|sao|bao\s+(?:giờ|gio|lâu|lau|nhiêu|nhieu)
                 |có\s+được|được\s+phép|có\s+cho\s+phép
                 |tìm|tim|tra\s+cứu|xem|giải\s+thích|cho\s+(?:mình|tôi)\s+biết
@@ -124,6 +152,150 @@ fn asks_about_server(sentence: &str) -> bool {
         .unwrap()
     });
     ask.is_match(text)
+}
+
+/// A permission question about a specific chat channel names the community
+/// context even when the member leaves out the word "server".
+fn is_posting_question(text: &str) -> bool {
+    static CHANNEL: OnceLock<Regex> = OnceLock::new();
+    static POST: OnceLock<Regex> = OnceLock::new();
+    static PERMISSION: OnceLock<Regex> = OnceLock::new();
+    static PURPOSE: OnceLock<Regex> = OnceLock::new();
+    let channel = CHANNEL.get_or_init(|| {
+        Regex::new(
+            r"(?ix)<\#\d+>|\#general\b|\b(?:
+            kênh\s+(?:chat\s+)?(?:chung|này|công\s+khai|nsfw)
+            |chat\s+chung|(?:general|this|public|nsfw)\s+(?:chat|channel)
+        )\b",
+        )
+        .unwrap()
+    });
+    let post = POST.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:đăng|gửi|chia\s+sẻ|post|send|share|upload)\b").unwrap()
+    });
+    let permission = PERMISSION.get_or_init(|| {
+        Regex::new(
+            r"(?ix)\b(?:
+            (?:có\s+)?(?:ổn|được|được\s+phép|bị\s+cấm|vi\s+phạm)\s+không
+            |có\s+được|được\s+phép|cho\s+phép
+            |(?:can|could|may|should)\s+(?:i|we)|allowed|permitted|is\s+(?:it|that)\s+ok(?:ay)?
+        )\b",
+        )
+        .unwrap()
+    });
+    let Some(action) = post.find(text) else {
+        return false;
+    };
+    // "Retouch this to post ..." requests an edit. "Is it okay to post ...?"
+    // is a question about the posting itself.
+    let purpose = PURPOSE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:để(?:\s+(?:tôi|mình|em|tớ))?|(?:edit|retouch|crop|resize)\b.*\bto)\s+$",
+        )
+        .unwrap()
+    });
+    !purpose.is_match(&text[..action.start()])
+        && channel.is_match(text)
+        && permission.is_match(text)
+}
+
+fn adult_content(text: &str) -> bool {
+    static ADULT: OnceLock<Regex> = OnceLock::new();
+    let adult = ADULT.get_or_init(|| {
+        Regex::new(
+            r"(?ix)\b(?:
+            18\s*\+|(?:nsfw|sex|sexual|explicit|suggestive|adult\s+content|người\s+lớn
+            |gợi\s+(?:dục|cảm)|khiêu\s+(?:dâm|gợi)|nhạy\s+cảm|tình\s+dục|đồi\s+trụy)\b
+        )",
+        )
+        .unwrap()
+    });
+    adult.is_match(text)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Topic {
+    General,
+    Posting,
+    AdultPosting,
+}
+
+impl Topic {
+    pub fn is_posting(self) -> bool {
+        matches!(self, Self::Posting | Self::AdultPosting)
+    }
+
+    pub fn for_question(text: &str) -> Self {
+        match sentences(&unquoted(text)).find(|s| is_posting_question(s)) {
+            Some(question) if adult_content(question) => Self::AdultPosting,
+            Some(_) => Self::Posting,
+            None => Self::General,
+        }
+    }
+
+    // Expand BM25 locally while preserving the member's own wording for embeddings.
+    pub fn synonyms(self) -> &'static str {
+        match self {
+            Self::AdultPosting => "NSFW 18+ sex",
+            _ => "",
+        }
+    }
+
+    pub fn accepts(self, passage: &str) -> bool {
+        self != Self::AdultPosting || adult_channel_rule(passage)
+    }
+}
+
+fn adult_channel_rule(mut text: &str) -> bool {
+    static SCOPE: OnceLock<Regex> = OnceLock::new();
+    let scope = SCOPE.get_or_init(|| {
+        Regex::new(
+            r"(?ix)\b(?:
+            kênh|chat|trò\s+chuyện|channels?|công\s+khai|public|xác\s+minh|chứng\s+thực
+            |(?:no|cấm(?:\s+tuyệt\s+đối)?|không\s+(?:được|cho\s+phép))\s+
+                (?:(?:đăng|gửi|chia\s+sẻ|nội\s+dung|hình\s+ảnh|ảnh|posting)\s+)*
+                (?:nsfw|18|sex|gợi\s+dục|khiêu\s+(?:dâm|gợi)|nhạy\s+cảm|explicit)
+        )\b",
+        )
+        .unwrap()
+    });
+    // The same Markdown heading can be prepended to every rule in the file.
+    while let Some((heading, body)) = text.split_once('\n') {
+        if !heading.starts_with('#') {
+            break;
+        }
+        text = body;
+    }
+    adult_content(text) && scope.is_match(text)
+}
+
+pub fn missing_rule(question: &str) -> &'static str {
+    if question.contains("kênh") || question.contains("chung") {
+        "Mình chưa tìm thấy quy định phù hợp trong Data Leviathan để xác nhận việc này. Bạn nên hỏi quản trị viên trước khi đăng."
+    } else {
+        "I couldn't verify a rule for this situation in Data Leviathan. Check with a moderator before posting."
+    }
+}
+
+/// Only a request for a citation without a new subject can reuse a prior question.
+pub fn is_rule_follow_up(text: &str) -> bool {
+    static FOLLOW_UP: OnceLock<Regex> = OnceLock::new();
+    FOLLOW_UP
+        .get_or_init(|| {
+            Regex::new(
+                r"(?ix)^
+        (?:
+            (?:(?:bạn|hãy|thử|vui\s+lòng)\s+)*(?:trích(?:\s+dẫn)?|dẫn|chỉ\s+ra)\s+
+            (?:điều\s+)?(?:luật|nội\s+quy|quy\s+định)(?:\s+(?:của\s+)?(?:server|máy\s+chủ|đó))?
+            (?:\s+(?:xem|nào|đi|nhé|giúp\s+mình))*
+            |(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:cite|quote|show)\s+
+              (?:(?:me|the|that|applicable|relevant|server)\s+)*rule(?:\s+(?:for\s+that|please))?
+            |which\s+(?:server\s+)?rule\s+(?:says|covers)\s+that
+        )[.!?]*$",
+            )
+            .unwrap()
+        })
+        .is_match(text.trim())
 }
 
 pub fn sources(value: &serde_json::Value) -> String {
@@ -375,6 +547,13 @@ mod tests {
     #[test]
     fn community_questions_need_an_explicit_server_or_library_reference() {
         for text in [
+            "thế tôi đăng ảnh gợi dục lên kênh chat chung, có ổn không\n",
+            "Được phép gửi link lên kênh chung không?",
+            "Can I post images in #general?",
+            "Is it okay to share invitations in general chat?",
+            "thử trích dẫn luật server xem nào",
+            "Trích dẫn luật server về quảng cáo",
+            "Cite the server rule about spam.",
             "What are the server rules?",
             "What are the rules of the server?",
             "Server guidelines",
@@ -403,6 +582,14 @@ mod tests {
     #[test]
     fn general_questions_and_creative_requests_do_not_open_the_library() {
         for text in [
+            "Chỉnh ảnh này để mình đăng lên kênh chat chung nhé",
+            "Bạn sửa ảnh giúp mình để đăng lên kênh chat chung được không?",
+            "Chỉnh màu ảnh giúp tôi để tôi đăng lên kênh chat chung được không?",
+            "Can I retouch this photo to post in #general?",
+            "Retouch this image to post in #general.",
+            "Can I post photos on Instagram?",
+            "thế tôi đăng ảnh lên mạng, có ổn không",
+            "> thế tôi đăng ảnh gợi dục lên kênh chat chung, có ổn không\nChỉnh màu thôi nhé",
             "Can you retouch an image?",
             "Chỉnh lại ảnh này cho tôi được không?",
             "Retouch this photo for our server banner",
@@ -415,6 +602,8 @@ mod tests {
             "Data Leviathan is a project.",
             "When is the next meetup?",
             "What are the rules of chess?",
+            "Show me the rule.",
+            "Which rule says that?",
             "How do I configure a web server?",
             "How do I create a Discord server?",
             "How do I connect to this server over SSH?",
@@ -427,6 +616,45 @@ mod tests {
             "Explain what `server rules` means.",
         ] {
             assert!(!is_server_question(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_posting_topic_comes_from_the_question_itself() {
+        use super::Topic;
+        for text in [
+            "> Can I post NSFW photos in #general?\nWhat are the server rules on spam?",
+            "Here is some NSFW terminology. Can I post an invitation in #general?",
+            "Can I post the event rules in #general? I also need the NSFW channel name.",
+        ] {
+            assert_ne!(Topic::for_question(text), Topic::AdultPosting, "{text}");
+        }
+        for text in [
+            "Thế tôi đăng ảnh gợi dục lên kênh chat chung, có ổn không?",
+            "Can I post explicit pictures in #general?",
+            "Can I post NSFW photos in this channel?",
+        ] {
+            assert_eq!(Topic::for_question(text), Topic::AdultPosting, "{text}");
+        }
+    }
+
+    #[test]
+    fn channel_rules_must_apply_to_the_topic_outside_shared_headings() {
+        for text in [
+            "10: Trò chuyện liên quan đến sex, 18+ mời vào nsfw-chat",
+            "4. Cấm đăng ảnh NSFW.",
+            "Cấm tuyệt đối đăng ảnh khiêu gợi.",
+            "Adult content is restricted to the private channel.",
+            "No explicit images.",
+        ] {
+            assert!(super::adult_channel_rule(text), "{text}");
+        }
+        for text in [
+            "# Nội quy kênh chat\n15: Không dùng hình ảnh quốc kỳ trong nội dung khiêu gợi.",
+            "# NSFW\n12: Không đăng quảng cáo ở kênh chat chung.",
+            "15: Không dùng hình ảnh quốc kỳ trong nội dung khiêu gợi.",
+        ] {
+            assert!(!super::adult_channel_rule(text), "{text}");
         }
     }
 

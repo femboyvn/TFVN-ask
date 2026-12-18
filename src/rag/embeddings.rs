@@ -1,6 +1,6 @@
 //! Optional, operator-configured local embeddings. No chatbot credentials are used.
 
-use super::{Document, Library, Store};
+use super::{Document, Library, Store, Topic};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::json;
@@ -453,6 +453,7 @@ fn semantic_hits(
     guild: u64,
     query: &[f32],
     floor: f32,
+    topic: Topic,
     source: Option<&str>,
 ) -> Option<Vec<super::Hit>> {
     let mut scores = Vec::new();
@@ -467,7 +468,7 @@ fn semantic_hits(
             }
             compatible = true;
             let score = row.iter().zip(query).map(|(a, b)| a * b).sum::<f32>();
-            if score >= floor {
+            if score >= floor && topic.accepts(&doc.index.passages[index].text) {
                 scores.push((score, name, doc, index));
             }
         }
@@ -542,6 +543,7 @@ impl Store {
             }
         }
         self.with_documents(guild, move |library, path| {
+            let topic = Topic::for_question(&query);
             let dense = embedding.and_then(|(vector, floor)| {
                 // The endpoint can change models behind an unchanged alias.
                 for doc in library.docs.values_mut() {
@@ -559,12 +561,13 @@ impl Store {
                         state.last_mismatch = Some(Instant::now());
                     }
                 }
-                semantic_hits(library, guild, &vector, floor, source.as_deref())
+                semantic_hits(library, guild, &vector, floor, topic, source.as_deref())
             });
             let words = super::ranked_hits(
                 &library.docs,
                 guild,
                 &query,
+                topic,
                 source.as_deref(),
                 if dense.is_some() { 24 } else { limit },
             );
@@ -710,6 +713,38 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(passages, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn unrelated_high_similarity_cannot_replace_channel_rules() {
+        // The embedding endpoint ranks the narrow restriction highest.
+        let (base, mut requests) = serve_recorded_responses(vec![
+            batch(&[[0.8, 0.6], [0.7, 0.7], [1., 0.]]),
+            batch(&[[1., 0.]]),
+        ])
+        .await;
+        let dir = TempDir::new("hybrid-channel-rules");
+        let store = local_store(&dir, &base, "tiny");
+        let rules = "1: Kênh NSFW cần xác minh.\n2: Trò chuyện 18+ ở nsfw-chat.\n3: Không dùng quốc kỳ trong hình ảnh khiêu gợi.";
+        store
+            .publish(1, 2, 7, "rules.md".into(), rules.as_bytes().to_vec())
+            .await
+            .unwrap();
+        wait_until_ready(&store).await;
+        let query = "Can I post suggestive pictures in general chat?";
+        let result = store
+            .call(
+                "data-leviathan",
+                &json!({"guild_id":1,"query":query,"limit":2}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["mode"], "hybrid");
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|hit| hit["line"] != 3));
+        requests.try_recv().unwrap();
+        assert_eq!(requests.try_recv().unwrap()["input"], json!([query]));
     }
 
     #[tokio::test]

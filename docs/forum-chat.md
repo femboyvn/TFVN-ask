@@ -42,7 +42,9 @@ The server owner or an administrator can [publish for the whole server](../READM
 
 Ordinary attachments stay in the thread's context. To publish a file from an earlier message, attach it again with the request. Use prefix commands such as `!knowsphere rag remove` outside eligible forum threads.
 
-For an ordinary forum question, ask about the server explicitly, for example `What are this server's rules?` or `Nội quy server mình là gì?`. KnownSphere checks each comment separately. A previous discussion about rules or an attached file cannot turn on document search for a new request to retouch a photo. To continue a lookup, include the server or Data Leviathan in the new question.
+For an ordinary forum question, ask about the server or permission to post in a channel. Try `What are this server's rules?` or `Mình đăng ảnh lên kênh chat chung được không?`. To request a citation, reply to the answer with `Thử trích dẫn luật server xem nào`. The bot can use your earlier question in that thread even with memory off. It skips other members’ questions and previous answers when resolving the topic.
+
+KnownSphere checks each comment separately. A previous discussion about rules or an attached file cannot turn on document search for a new request to retouch a photo.
 
 Members can see answers even when they cannot open the original upload channel. Citation links still require access to that channel. See the [RAG operator guide](rag.md) for optional local embeddings and data handling.
 

@@ -119,7 +119,7 @@ Local keyword search works without an extra service or key. For matches across d
 
 Each server can publish up to 16 files and 64 separate typed notes. Each file can be up to 256 KiB and 1,024 passages. Filenames can contain up to 80 letters, digits, spaces, dots, underscores, hyphens and parentheses. Use short headings, separate topics with blank lines, and include column names on the first line of a CSV.
 
-**Ask about this server explicitly** to use the library during normal chat. Try `KnownSphere, what are this server's rules?` or `KnownSphere, nội quy server mình là gì?`. To search just the library, use `Data Leviathan, where does the Lantern group meet?`. Include the server or library in follow-up questions too.
+**Ask about the server or a chat channel** to use the library during normal chat. Try `KnownSphere, what are this server's rules?` or `KnownSphere, mình đăng ảnh lên kênh chat chung được không?`. To ask for the source, reply to the bot with `Thử trích dẫn luật server xem nào`. To search just the library with a fresh question, use `Data Leviathan, where does the Lantern group meet?`.
 
 KnownSphere checks the latest typed request in chat and forum threads. An ordinary question or photo retouch skips document search, even if a published file uses the same words. For a server question, the model can read up to three initial passages, search for more details and cite the original messages. These tools work with member memory turned off.
 

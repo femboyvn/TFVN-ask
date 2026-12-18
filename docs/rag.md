@@ -71,11 +71,15 @@ The west entrance has bicycle parking.
 
 Use UTF-8 Markdown (`.md`, `.markdown`), plain text (`.txt`) or CSV (`.csv`). Each server can store 16 files. Each file can contain up to 256 KiB and 1,024 passages. Filenames can contain up to 80 letters, digits, spaces, dots, hyphens, underscores and parentheses. Each server can also store 64 typed notes of up to 4,096 characters and 32 passages each. Discord's message length limit still applies.
 
-Use descriptive filenames and short headings. Separate topics with blank lines. The index splits long paragraphs and groups CSV lines into passages of up to 1,000 characters. Short Markdown headings or the first CSV line provide context. Include column names on the first line and keep each CSV record on one line for accurate references.
+Use descriptive filenames and short headings. Separate topics with blank lines. In Markdown and text files, put each numbered rule on its own line. For example, `1: ...` and `2: ...` can have separate citations even without a blank line between them. Keep continuation lines with the rule they explain. The index splits long paragraphs and groups CSV lines into passages of up to 1,000 characters. Short Markdown headings or the first CSV line provide context. Include column names on the first line and keep each CSV record on one line for accurate references.
 
 ## How answers use the tools
 
-KnownSphere checks the latest typed question for an explicit reference to this server or Data Leviathan before searching. In chat, use a normal way of addressing the bot, such as `KnownSphere, what are this server's rules?`. In an active forum thread, `Nội quy server mình là gì?` works on its own. Repeat the server reference on follow-ups or use `Data Leviathan, …` for a library-only answer.
+KnownSphere searches when the latest typed question asks about this server, Data Leviathan or permission to post in a specific chat channel. In chat, use a normal way of addressing the bot, such as `KnownSphere, can I post invitations in #general?`. In an active forum thread, `Mình đăng ảnh lên kênh chat chung được không?` works on its own.
+
+To ask for the source, reply to the bot with `Cite the server rule` or `Thử trích dẫn luật server xem nào`. KnownSphere searches current documents using your preceding question in that channel or thread. It can use a direct reply or your recent forum question even with memory off. Without a reply in ordinary chat it needs your saved conversation history. If the topic is missing, it asks for clarification. A follow-up that names a new topic starts a fresh search.
+
+For posting questions, the bot uses only the shared library and requires a valid passage citation. Channel directions and access requirements can be relevant even when the documents say nothing about a specific kind of post. The bot is instructed to identify that gap and avoid guessing penalties. If it cannot verify a rule, it says so.
 
 Earlier messages and attachment contents cannot enable a lookup. A general request such as `Retouch this photo` skips keyword search and query embeddings, and the model receives no document tools or new passages. A matching word in a published rule is insufficient. Quiz submissions also skip retrieval.
 

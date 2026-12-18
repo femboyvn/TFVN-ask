@@ -805,6 +805,29 @@ fn reserved_text_chars(item: &ForumMessage, bot_id: u64) -> usize {
         .sum()
 }
 
+/// Resolve the speaker before rendering the shared transcript or adding files.
+pub fn previous_question<'a>(
+    current: &ForumMessage,
+    starter: &'a ForumMessage,
+    recent: &'a [ForumMessage],
+    bot_id: u64,
+) -> Option<&'a str> {
+    let mut earlier = recent.iter().chain([starter]).filter(|m| m.id < current.id);
+    let own = |m: &&ForumMessage| !m.is_bot && m.author_id == current.author_id;
+    let question = if let Some(id) = current.reference_id {
+        let target = earlier.clone().find(|m| m.id == id)?;
+        let request_id = if target.author_id == bot_id {
+            target.reference_id?
+        } else {
+            target.id
+        };
+        earlier.find(|m| m.id == request_id && own(m))?
+    } else {
+        earlier.filter(own).max_by_key(|m| m.id)?
+    };
+    Some(&question.content)
+}
+
 pub fn build_context(
     current_id: u64,
     starter: &ForumMessage,
@@ -1139,6 +1162,37 @@ mod tests {
             url: format!("https://cdn.discordapp.com/attachments/1/{id}/{filename}"),
             description: String::new(),
         }
+    }
+
+    #[test]
+    fn a_rule_citation_follows_only_the_requesters_own_forum_question() {
+        let first = item(1, 10, false, None, "Can I post in #general?");
+        let recent = [
+            item(6, 10, false, None, "a later edit"),
+            item(4, 99, true, Some(3), "reply to someone else"),
+            item(3, 11, false, None, "another member"),
+            item(2, 99, true, Some(1), "a bot answer"),
+        ];
+        let current = item(5, 10, false, Some(2), "Cite the server rule");
+        assert_eq!(
+            previous_question(&current, &first, &recent, 99),
+            Some(first.content.as_str())
+        );
+        for reference_id in [Some(3), Some(4), Some(40)] {
+            let reply = ForumMessage {
+                reference_id,
+                ..current.clone()
+            };
+            assert_eq!(previous_question(&reply, &first, &recent, 99), None);
+        }
+        let next = ForumMessage {
+            reference_id: None,
+            ..current
+        };
+        assert_eq!(
+            previous_question(&next, &first, &recent, 99),
+            Some(first.content.as_str())
+        );
     }
 
     #[test]

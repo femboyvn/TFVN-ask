@@ -38,7 +38,9 @@ In text channels, other threads and posts older than the activation time, KnownS
 
 Ask `Data Leviathan, how do I join?` or `find the event schedule in Data Leviathan` without a bot mention. These [community Q&A requests](rag.md#community-qa) use only the latest question and published server sources. The bot replies in the thread with citations or says it couldn’t verify an answer. It can list the available sources with `data-leviathan list`.
 
-The server owner or an administrator can [publish for the whole server](../README.md#server-documents) in the opening post or a comment. Send `Add to Data Leviathan: <text>` or attach one UTF-8 Markdown, text or CSV file to the same message as `Add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Wait for the confirmation in the thread. No model selection is needed.
+The server owner or an administrator can [publish for the whole server](../README.md#server-documents) in the opening post or a comment. Send `Add to Data Leviathan: <text>` or attach one PDF, Markdown, text or CSV file to the same message as `Add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Wait for the confirmation in the thread. No model selection is needed.
+
+For a [PDF import](rag.md#pdf-imports), attach one text-based PDF up to 8 MiB. The bot uses MarkItDown MCP locally and keeps the extracted Markdown under the original filename. Citations link to the published message.
 
 Ordinary attachments stay in the thread's context. To publish a file from an earlier message, attach it again with the request. Use prefix commands such as `!knowsphere rag remove` outside eligible forum threads.
 

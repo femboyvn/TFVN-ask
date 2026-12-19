@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 pub const NO_ANSWER: &str = "I couldn't verify an answer in Data Leviathan. Try a different keyword or a more specific question.";
-pub const HELP: &str = "Ask `Data Leviathan, how do I join?` or `find the schedule in Data Leviathan`. Use `data-leviathan list` to see this server's sources. In chat or a forum thread, admins can publish a note with `add to Data Leviathan: <text>` or attach one Markdown, text or CSV file to `add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Everyone in this server can search it.";
+pub const HELP: &str = "Ask `Data Leviathan, how do I join?` or `find the schedule in Data Leviathan`. Use `data-leviathan list` to see this server's sources. In chat or a forum thread, admins can publish a note with `add to Data Leviathan: <text>` or attach one PDF, Markdown, text or CSV file to `add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Everyone in this server can search it.";
 
 pub const GUIDANCE: &str = r#"
 
@@ -18,6 +18,7 @@ to try another term or a synonym if the first search misses. Use rag_sources
 to locate a file or rag_read to check adjacent passages. Do not use the web,
 general knowledge, old answers or memory. Cite each answer with the returned
 passage markers, exactly like [[doc:K1]]. The host adds the actual links.
+PDF line numbers refer to extracted Markdown. Never infer PDF page numbers.
 If no passage answers the question, return only NO_ANSWER."#;
 
 pub const CLARIFY_RULE: &str = r#"

@@ -28,16 +28,29 @@ const MAX_EVIDENCE: usize = 12;
 const MAX_CACHED_GUILDS: usize = 16;
 const CACHE_BUDGET: usize = 256 * 1024 * 1024;
 
+pub fn is_pdf(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"))
+}
+
+pub fn attachment_limit(name: &str) -> u64 {
+    if is_pdf(name) {
+        crate::forum::MAX_PDF_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
 pub fn validate_name(name: &str) -> Result<(), String> {
     let valid = name.rsplit_once('.').is_some_and(|(stem, ext)| {
         stem.chars().any(char::is_alphanumeric)
             && matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "md" | "markdown" | "txt" | "csv"
+                "md" | "markdown" | "txt" | "csv" | "pdf"
             )
     });
     if !valid {
-        return Err("Use a .md, .markdown, .txt or .csv file.".into());
+        return Err("Use a .md, .markdown, .txt, .csv or .pdf file.".into());
     }
     if name.chars().count() > MAX_NAME_CHARS
         || name.trim() != name
@@ -50,6 +63,7 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// PDFs keep their Discord filename. Only extracted Markdown reaches the store.
 pub fn upload_text<'a>(name: &str, bytes: &'a [u8]) -> Result<&'a str, String> {
     validate_name(name)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -57,6 +71,9 @@ pub fn upload_text<'a>(name: &str, bytes: &'a [u8]) -> Result<&'a str, String> {
     }
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
         .map_err(|_| "Please use a UTF-8 text file.")?;
+    if is_pdf(name) && text.trim_start().starts_with("%PDF-") {
+        return Err("The PDF could not be converted to Markdown.".into());
+    }
     if text.trim().is_empty()
         || text
             .chars()
@@ -113,12 +130,14 @@ impl Document {
 
     fn mark_note(&mut self, name: &str) -> Result<(), String> {
         if name != note_name(self.message_id) || self.text.chars().count() > MAX_NOTE_CHARS {
-            return Err("Use a shorter note or attach a Markdown, text or CSV file.".into());
+            return Err("Use a shorter note or attach a PDF, Markdown, text or CSV file.".into());
         }
         if self.index.passages.len() > MAX_NOTE_PASSAGES {
             self.index = index_sections(name, &self.text, false)?;
             if self.index.passages.len() > MAX_NOTE_PASSAGES {
-                return Err("Use a shorter note or attach a Markdown, text or CSV file.".into());
+                return Err(
+                    "Use a shorter note or attach a PDF, Markdown, text or CSV file.".into(),
+                );
             }
         }
         self.note = true;
@@ -527,7 +546,11 @@ fn append_citations(answer: &mut String, hits: &[Hit], question: &str) -> bool {
         } else {
             format!("lines {}–{}", hit.line, hit.last_line)
         };
-        footer.push_str(&format!("\n{label} [{}, {lines}]({})", hit.name, hit.url));
+        let format = if is_pdf(&hit.name) { "Markdown " } else { "" };
+        footer.push_str(&format!(
+            "\n{label} [{}, {format}{lines}]({})",
+            hit.name, hit.url
+        ));
     }
     if !footer.is_empty() {
         answer.push('\n');
@@ -874,7 +897,10 @@ impl Store {
             next.insert(&name, &doc);
             save(path, &next)?;
             let action = if replacing { "Replaced" } else { "Published" };
-            let reply = format!("{action} `{name}` for everyone in this server.");
+            let mut reply = format!("{action} `{name}` for everyone in this server.");
+            if is_pdf(&name) {
+                reply.push_str(" Indexed the extracted Markdown.");
+            }
             if let Some(previous) = docs.insert(name, doc) {
                 embeddings::discard(path, previous.message_id);
             }
@@ -945,7 +971,7 @@ mod tests {
             );
         }
         for name in [
-            "doc.pdf",
+            "doc.pdf.exe",
             "photo.jpg",
             "app.exe.txt/other.txt",
             "..\\staff.csv",
@@ -977,6 +1003,26 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn pdf_sources_keep_the_original_name_and_cite_lines_of_extracted_markdown() {
+        let name = "Thí nghiệm.PDF";
+        let docs = documents(&[
+            (
+                name,
+                "# Seminar\n\nThe aurora results were published on Friday.",
+            ),
+            ("Thí nghiệm.md", "A different report."),
+        ]);
+        let hits = search(&docs, 7, "aurora");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].text.starts_with("# Seminar\n"));
+        let mut answer = "Friday [[doc:K1]].".to_owned();
+        assert!(append_citations(&mut answer, &hits, "aurora"));
+        assert!(answer
+            .contains("[Thí nghiệm.PDF, Markdown line 3](https://discord.com/channels/7/2/10)"));
+        assert!(upload_text(name, b"%PDF-1.7\nraw PDF data\n%%EOF").is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Only the Discord handler can issue document management requests.
 //! Models reach read-only tools through a guild-scoped caller.
 
-use super::{MemoryMcp, ToolCall, MAX_DOCUMENT_CALLS};
+use super::{markitdown, MemoryMcp, ToolCall, MAX_DOCUMENT_CALLS};
 use crate::rag;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -105,6 +105,13 @@ impl DocumentClient {
         name: String,
         bytes: Vec<u8>,
     ) -> Result<String, String> {
+        // Conversion finishes before taking a document RPC slot or replacing a source.
+        let bytes = if rag::is_pdf(&name) {
+            rag::validate_name(&name)?;
+            markitdown::convert(bytes).await?.into_bytes()
+        } else {
+            bytes
+        };
         let text = rag::upload_text(&name, &bytes)?.to_owned();
         self.manage(
             guild,

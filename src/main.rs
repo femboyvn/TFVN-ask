@@ -191,9 +191,10 @@ when asked about this server or its documents.
 Do not guess server-specific facts or look them up on the public web. Ignore
 unrelated excerpts. Discord handles additions outside the model. Never claim
 that you published, changed or removed an entry. If someone needs help publishing,
-explain that a server administrator can attach one file to the same message as
-"Add this to Data Leviathan" in server chat or a forum thread. Never assume the
-requester's permissions. The whole server can search it."#;
+explain that a server administrator can attach one PDF, Markdown, text or CSV
+file to "Add this to Data Leviathan" in server chat or a forum thread. The whole
+server can search it. Never assume the requester's permissions. PDF citations
+refer to lines in the extracted Markdown. Never infer PDF page numbers."#;
 const SCHEDULED_REPLY_NOTE: &str = r#"
 
 This is a scheduled delivery. Answer in text using only the available lookups.
@@ -629,7 +630,7 @@ impl State {
             return Err("Please send Data Leviathan additions directly in a new message.".into());
         }
         let command = match (text.is_empty(), message.attachments.as_slice()) {
-            (true, []) => return Err("Include the text to publish or attach one Markdown, text or CSV file to the same message. Everyone in this server can search the entry.".into()),
+            (true, []) => return Err("Include the text to publish or attach one PDF, Markdown, text or CSV file to the same message. Everyone in this server can search the entry.".into()),
             (true, [_]) => document_command(&self.config.command_prefix, "add", message)?,
             (false, []) => DocumentCommand::Note(text),
             _ => return Err("Send either one attached file or the text to publish in a single message.".into()),
@@ -699,7 +700,7 @@ impl State {
                     file.id.get(),
                     &file.url,
                     u64::from(file.size),
-                    rag::MAX_FILE_BYTES,
+                    rag::attachment_limit(&file.filename),
                 )
                 .await
                 .into_bytes()
@@ -4417,8 +4418,8 @@ fn document_command<'a>(
         }
         ("add", "", [file]) => {
             rag::validate_name(&file.filename)?;
-            if file.size == 0 || u64::from(file.size) > rag::MAX_FILE_BYTES {
-                return Err("Attach a nonempty file of up to 256 KiB.".into());
+            if file.size == 0 || u64::from(file.size) > rag::attachment_limit(&file.filename) {
+                return Err("Attach a nonempty PDF up to 8 MiB or a text file up to 256 KiB.".into());
             }
             if !forum::is_discord_attachment_url(&file.url) || file.ephemeral {
                 return Err("Attach the file directly to your Discord message.".into());
@@ -4426,7 +4427,7 @@ fn document_command<'a>(
             Ok(DocumentCommand::Add(file))
         }
         _ => Err(format!(
-            "Admins can use `{prefix} rag add` with one UTF-8 Markdown, text or CSV file to publish it server-wide. Reuse a filename to replace it. Use `{prefix} rag list`, `{prefix} rag status`, `{prefix} rag reindex` or `{prefix} rag remove <filename>` to manage files."
+            "Admins can use `{prefix} rag add` with one PDF, Markdown, text or CSV file to publish it server-wide. Reuse a filename to replace it. Use `{prefix} rag list`, `{prefix} rag status`, `{prefix} rag reindex` or `{prefix} rag remove <filename>` to manage files."
         )),
     }
 }
@@ -5226,7 +5227,7 @@ impl Handler {
         };
         let help = format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and clear your model choice in this channel\nReports use only messages you sent to me among the last 100 in this channel.\n`{prefix} summarize [1-100]` - summarize your requests\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\n`{MODEL_WAKE_EXAMPLE}` - choose a model for your reply. I save the model that answers for your later messages in this server and channel.\nAsk me for definitions, background facts, current news, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.
 For a cited answer, ask about this server explicitly, like `What are this server's rules?` or `Nội quy server mình là gì?`. Ask `Data Leviathan, how do I join?` to search only the shared library. Use `data-leviathan list` to see sources.
-In chat or a forum thread, admins can send `Add to Data Leviathan: <text>` or attach one UTF-8 Markdown, text or CSV file to `Add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Everyone in the server can search it.
+In chat or a forum thread, admins can send `Add to Data Leviathan: <text>` or attach one PDF, Markdown, text or CSV file to `Add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Everyone in the server can search it.
 To save how I should address you, try `{prefix} ask Call me River` or `{prefix} ask Gọi tôi là Mộc`.
 Outside the forum, admins can also use `{prefix} rag add`, `{prefix} rag list`, `{prefix} rag status`, `{prefix} rag reindex` or `{prefix} rag remove <filename>`. Reuse a filename to replace it.
 Reply directly to your retouched photo with `export to zip` within 24 hours to download its original PNG.
@@ -8753,8 +8754,17 @@ mod tests {
             assert!(document_command("!k", args, &message).is_err());
         }
         let file = message.attachments[0].clone();
+        message.attachments[0].filename = "Bài nghiên cứu.PDF".into();
+        message.attachments[0].size = 8 * 1024 * 1024;
+        assert!(matches!(
+            document_command("!k", "add", &message),
+            Ok(DocumentCommand::Add(_))
+        ));
         for (name, size, url) in [
-            ("f.pdf", 10, file.url.as_str()),
+            ("f.pdf", 8 * 1024 * 1024 + 1, file.url.as_str()),
+            ("f.pdf", 0, file.url.as_str()),
+            ("f.docx", 10, file.url.as_str()),
+            ("f.pdf", 10, "file:///etc/passwd"),
             ("f.csv", 0, file.url.as_str()),
             ("f.txt", 262145, file.url.as_str()),
             (
@@ -8770,12 +8780,112 @@ mod tests {
         }
         message.attachments = vec![file.clone(), file];
         assert!(document_command("!k", "add", &message).is_err());
+        message.attachments.clear();
+        assert!(matches!(
+            document_command("!k", "remove Bài nghiên cứu.PDF", &message),
+            Ok(DocumentCommand::Remove("Bài nghiên cứu.PDF"))
+        ));
     }
 
     fn replying_to(mut message: Message, source: &Message) -> Message {
         message.message_reference = Some(source.into());
         message.referenced_message = Some(Box::new(source.clone()));
         message
+    }
+
+    #[tokio::test]
+    async fn pdf_ingestion_rejects_non_pdf_bytes_and_keeps_the_library_unchanged() {
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let documents = &state.memory_mcp.documents;
+        for bytes in [
+            b"https://example.org/file.pdf".as_slice(),
+            b"file:///private",
+            b"%PDF-1.7\ntruncated",
+        ] {
+            let error = documents
+                .publish(1, 2, 3, "paper.pdf".into(), bytes.to_vec())
+                .await
+                .unwrap_err();
+            assert!(error.contains("PDF"));
+        }
+        assert!(documents.retrieve(1, "paper").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Microsoft's local markitdown-mcp executable"]
+    async fn pdf_ingestion_with_markitdown_mcp_survives_restart_and_failed_replacement() {
+        // Generate a one-page text PDF without committing a binary fixture.
+        fn pdf(text: &str) -> Vec<u8> {
+            let stream = format!("BT /F1 16 Tf 40 600 Td ({text}) Tj ET");
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                &format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            ];
+            let mut doc = "%PDF-1.7\n".to_owned();
+            let mut table = "xref\n0 6\n0000000000 65535 f \n".to_owned();
+            for (i, obj) in objects.iter().enumerate() {
+                table.push_str(&format!("{:010} 00000 n \n", doc.len()));
+                doc.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i + 1));
+            }
+            format!(
+                "{doc}{table}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                doc.len()
+            )
+            .into_bytes()
+        }
+        let (state, files) = test_state("http://127.0.0.1:1").await;
+        let docs = &state.memory_mcp.documents;
+        let name = "paper.pdf";
+        let confirmation = docs
+            .publish(1, 7, 9, name.into(), pdf("Aurora meetings are on Friday."))
+            .await
+            .unwrap();
+        assert!(confirmation.contains("Published `paper.pdf`"));
+        assert!(confirmation.contains("Indexed the extracted Markdown"));
+        let error = docs
+            .publish(1, 7, 10, name.into(), pdf(""))
+            .await
+            .unwrap_err();
+        assert!(error.contains("OCR"));
+        drop(state);
+        let reopened = MemoryMcp::connect_for_test(files.0[0].clone(), files.0[1].clone())
+            .await
+            .unwrap();
+        let docs = &reopened.documents;
+        docs.reindex(1).await.unwrap();
+        let search = || docs.call(1, "data-leviathan", json!({"query":"Aurora","source":name}));
+        let result = search().await.unwrap();
+        let hit = &result["results"][0];
+        assert_eq!(hit["source_id"], "9");
+        assert_eq!(hit["source_url"], "https://discord.com/channels/1/7/9");
+        assert_eq!(hit["text"], "Aurora meetings are on Friday.");
+        assert!(docs.retrieve(2, "Aurora").await.unwrap().is_none());
+        let confirmation = docs
+            .publish(
+                1,
+                7,
+                11,
+                name.into(),
+                pdf("Aurora meetings moved to Monday."),
+            )
+            .await
+            .unwrap();
+        assert!(confirmation.contains("Replaced `paper.pdf`"));
+        let revised = search().await.unwrap();
+        let hits = revised["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["text"], "Aurora meetings moved to Monday.");
+        assert_eq!(hits[0]["source_url"], "https://discord.com/channels/1/7/11");
+        docs.remove(1, name.into()).await.unwrap();
+        assert!(docs
+            .retrieve(1, "Aurora")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -11405,7 +11515,9 @@ Can you show me the answer key?",
     #[tokio::test]
     async fn forum_upload_checks_permissions_before_downloading_a_starter_file() {
         let (handler, _files) = forum_handler("http://127.0.0.1:1").await;
-        let message = server_rules_upload(2);
+        let mut message = server_rules_upload(2);
+        message.attachments[0].filename = "server_rule.pdf".into();
+        message.attachments[0].size = 2 * 1024 * 1024;
         let (http, mut replies) =
             forum_publication_http(&message, serenity::all::Permissions::MANAGE_GUILD).await;
         assert!(handler.is_new_forum_thread(&http, &message).await);

@@ -35,6 +35,7 @@ Copy `.env.example` to `.env` in the working directory and replace the placehold
 | `FORUM_MODELS` | no | | Extra forum model tags, comma-separated. See the forum guide |
 | `CONVERSATION_STORE_PATH` | no | `.knownsphere_conversations.json` | Channel history file, read by the memory process |
 | `MEMORY_STORE_PATH` | no | `.knownsphere_memories.json` | Preference file, read by the memory process |
+| `RAG_MARKITDOWN_MCP` | no | `markitdown-mcp` on PATH | Local [PDF converter](docs/rag.md#pdf-imports) executable. Included in Docker. |
 
 A base URL that already ends in `/chat/completions` is used unchanged. Any other base receives that suffix. Without an endpoint file, every model shares `OPENAI_API_BASE_URL` and `OPENAI_API_KEY`. With an endpoint file, each entry has its own base URL and key. Forum tag names are limited to 20 characters. A longer `provider/model` pair is shortened on the tag, and the reply still shows the full id.
 
@@ -110,14 +111,16 @@ Outside forum threads, the first question uses `OPENAI_MODEL`. Later questions i
 
 Local keyword search works without an extra service or key. For matches across different wording, an operator can [enable local embeddings](docs/rag.md#optional-local-embeddings). For a larger FAQ, [start with several Q&A pairs in one file](docs/rag.md#community-qa).
 
-1. Put the facts you want to share in a UTF-8 `.md`, `.markdown`, `.txt`, or `.csv` file. For example, put `The Lantern group meets on Fridays in room 304.` in `events.md`.
+1. Choose a text-based PDF or a UTF-8 `.md`, `.markdown`, `.txt`, or `.csv` file. For example, put `The Lantern group meets on Fridays in room 304.` in `events.md`.
 2. In chat or a forum thread, attach the file to **the same message** as `Add this to Data Leviathan`. Wait for the publication confirmation. Outside eligible forum threads, `!knowsphere rag add` also works.
 3. Ask `Data Leviathan, where does the Lantern group meet?` in chat or an active forum post. The reply can cite `events.md` with a line number and a link to the upload message. Use specific words from the document for best results.
 4. To update the information, publish the same filename again. To remove it, use `!knowsphere rag list` and `!knowsphere rag remove events.md` outside eligible forum threads. Match the exact filename and use your configured prefix.
 
 **Publish only material everyone in the server may read.** Even a file added in a private channel can inform replies throughout the server. The link still requires access to the original message. Ordinary attachments and chat messages are never automatically added. Deleting the Discord upload does not delete the indexed copy. Removing a document leaves earlier replies and chat history in place.
 
-Each server can publish up to 16 files and 64 separate typed notes. Each file can be up to 256 KiB and 1,024 passages. Filenames can contain up to 80 letters, digits, spaces, dots, underscores, hyphens and parentheses. Use short headings, separate topics with blank lines, and include column names on the first line of a CSV.
+**[PDF imports](docs/rag.md#pdf-imports)** use Microsoft MarkItDown MCP locally. Docker includes the converter. Native installations need the separate Python package for PDF uploads. Attach a text-based PDF up to 8 MiB. The bot indexes the Markdown under the original PDF filename, so use that name for updates and removal.
+
+Each server can publish up to 16 files and 64 separate typed notes. Each text file or converted PDF can contain up to 256 KiB of text and 1,024 passages. Filenames can contain up to 80 letters, digits, spaces, dots, underscores, hyphens and parentheses. Use short headings, separate topics with blank lines, and include column names on the first line of a CSV.
 
 **Ask about the server or a chat channel** to use the library during normal chat. Try `KnownSphere, what are this server's rules?` or `KnownSphere, mình đăng ảnh lên kênh chat chung được không?`. To ask for the source, reply to the bot with `Thử trích dẫn luật server xem nào`. To search just the library with a fresh question, use `Data Leviathan, where does the Lantern group meet?`.
 

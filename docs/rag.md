@@ -1,6 +1,6 @@
 # Data Leviathan
 
-KnownSphere answers community questions using a shared library of notes and files in the current Discord server. The existing MCP child handles search, so the default setup needs no new process, network port or API key. BM25 keyword search works immediately. You can also [enable local embeddings](#optional-local-embeddings) for questions phrased differently from the documents.
+KnownSphere answers community questions using a shared library of notes and files in the current Discord server. The existing MCP child handles search. BM25 keyword search works immediately. [PDF imports](#pdf-imports) run a local converter on demand. You can also [enable local embeddings](#optional-local-embeddings) for questions phrased differently from the documents.
 
 ## Community Q&A
 
@@ -67,9 +67,31 @@ The west entrance has bicycle parking.
 4. Ask “Data Leviathan, what is the club fee?” The bot should report that it cannot verify an answer.
 5. Publish a revised copy to update it, or use `!knowsphere rag remove guide.md` to remove the example.
 
+### PDF imports
+
+Attach `paper.pdf` to `Add this to Data Leviathan` in chat or an eligible forum thread. The server owner or an administrator can also use `!knowsphere rag add` in regular chat. Once publication succeeds, ask `Data Leviathan, what does paper.pdf say about the sample size?` with a topic from your paper.
+
+KnownSphere runs [Microsoft MarkItDown MCP](https://github.com/microsoft/markitdown/tree/main/packages/markitdown-mcp) locally over standard input and output. The bot passes the approved PDF bytes directly to the converter. Conversion needs no API key or listening port. The library saves the resulting Markdown under `paper.pdf`. It keeps `paper.md` as a separate document. Citations identify lines in the extracted Markdown and link to the Discord upload. Reindexing uses the saved text. To refresh the extraction, upload the same filename again. To remove it, use `!knowsphere rag remove paper.pdf`.
+
+**Docker** includes the converter. Rebuild the image before trying the first PDF upload.
+
+**Native installs** can install the pinned packages in a separate environment. Run these commands from the repository root with Python 3.11.
+
+```bash
+python3.11 -m venv "$HOME/.venvs/knowsphere-pdf"
+"$HOME/.venvs/knowsphere-pdf/bin/python" -m pip install -r src/mcp/markitdown-requirements.txt
+export RAG_MARKITDOWN_MCP="$HOME/.venvs/knowsphere-pdf/bin/markitdown-mcp"
+```
+
+Set `RAG_MARKITDOWN_MCP` in the bot's environment or `.env` to the absolute executable path without arguments. On Windows use the environment's `Scripts\markitdown-mcp.exe`. If unset, the bot looks for `markitdown-mcp` on PATH. Restart the bot after changing its environment. Other file types and existing searches work without the converter.
+
+To verify a native install before connecting to Discord, export the path as above and run `cargo test --locked pdf_ingestion_with_markitdown_mcp -- --ignored`. The test generates a PDF and checks publication, search, replacement and removal in a temporary library.
+
+Use an unlocked, text-based PDF. Run OCR on scans first. Check the extracted answers when a paper has complex tables or multiple columns. The bot converts one PDF at a time with a 30-second timeout. Empty, invalid, oversized or failed conversions leave any previous version in place.
+
 ### File limits
 
-Use UTF-8 Markdown (`.md`, `.markdown`), plain text (`.txt`) or CSV (`.csv`). Each server can store 16 files. Each file can contain up to 256 KiB and 1,024 passages. Filenames can contain up to 80 letters, digits, spaces, dots, hyphens, underscores and parentheses. Each server can also store 64 typed notes of up to 4,096 characters and 32 passages each. Discord's message length limit still applies.
+Use a PDF (`.pdf`) up to 8 MiB, or UTF-8 Markdown (`.md`, `.markdown`), plain text (`.txt`) or CSV (`.csv`). Each server can store 16 files. Each text file or converted PDF can contain up to 256 KiB of text and 1,024 passages. Split larger papers before uploading. Filenames can contain up to 80 letters, digits, spaces, dots, hyphens, underscores and parentheses. Each server can also store 64 typed notes of up to 4,096 characters and 32 passages each. Discord's message length limit still applies.
 
 Use descriptive filenames and short headings. Separate topics with blank lines. In Markdown and text files, put each numbered rule on its own line. For example, `1: ...` and `2: ...` can have separate citations even without a blank line between them. Keep continuation lines with the rule they explain. The index splits long paragraphs and groups CSV lines into passages of up to 1,000 characters. Short Markdown headings or the first CSV line provide context. Include column names on the first line and keep each CSV record on one line for accurate references.
 

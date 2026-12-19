@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 use tokio::task::JoinSet;
 
 mod documents;
+mod markitdown;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_CONCURRENT_SKILLS: usize = 4;
@@ -447,21 +448,42 @@ struct Transport {
 }
 
 impl Transport {
+    async fn initialize(&mut self) -> Result<(), String> {
+        let initialized = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion":PROTOCOL_VERSION,
+                    "capabilities":{},
+                    "clientInfo":{"name":"knowsphere-bot","version":env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
+        if initialized.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION) {
+            return Err("MCP protocol version mismatch".into());
+        }
+        self.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await
+    }
+
     async fn send(&mut self, value: &Value) -> Result<(), String> {
         write_rpc(&mut self.stdin, value)
             .await
             .map_err(|e| e.to_string())
     }
 
+    // The caller owns the deadline. MarkItDown has one budget for the full
+    // conversion, while the memory server gets a budget per startup request.
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         let mut line = String::new();
-        let bytes = tokio::time::timeout(RPC_TIMEOUT, self.stdout.read_line(&mut line))
+        let bytes = self
+            .stdout
+            .read_line(&mut line)
             .await
-            .map_err(|_| "MCP server timed out".to_owned())?
             .map_err(|e| e.to_string())?;
         if bytes == 0 {
             return Err("Memory MCP server closed its output".into());
@@ -710,23 +732,12 @@ impl MemoryMcp {
     }
 
     async fn from_transport(mut transport: Transport) -> Result<Self, String> {
-        let initialized = transport
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion":PROTOCOL_VERSION,
-                    "capabilities":{},
-                    "clientInfo":{"name":"knowsphere-bot","version":env!("CARGO_PKG_VERSION")}
-                }),
-            )
-            .await?;
-        if initialized.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION) {
-            return Err("Memory MCP protocol version mismatch".into());
-        }
-        transport
-            .send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .await?;
-        let listed = transport.request("tools/list", json!({})).await?;
+        tokio::time::timeout(RPC_TIMEOUT, transport.initialize())
+            .await
+            .map_err(|_| "MCP server timed out")??;
+        let listed = tokio::time::timeout(RPC_TIMEOUT, transport.request("tools/list", json!({})))
+            .await
+            .map_err(|_| "MCP server timed out")??;
         let available = listed
             .get("tools")
             .and_then(Value::as_array)

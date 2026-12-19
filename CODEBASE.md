@@ -12,6 +12,7 @@ Discord gateway
       v
 knowsphere                 OpenAI-compatible POST /chat/completions
 (serenity event loop) ---- web search and research
+      |               ---- markitdown-mcp over stdio during PDF publication
       |
       | stdio JSON-RPC, child is `knowsphere --memory-mcp`
       v
@@ -35,6 +36,7 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/forum.rs` | Forum tags, eligibility, audience detection, shared thread context, titles and persistent pauses |
 | `src/mcp.rs` | MCP server and client, tool catalog, scope injection |
 | `src/mcp/documents.rs` | Scoped document client and private management requests |
+| `src/mcp/markitdown.rs` | On-demand Microsoft MarkItDown stdio client for PDF imports |
 | `src/storage.rs` | Conversation and memory JSON stores, preference validation |
 | `src/skills.rs` | Weather, quotes, clock, dice, charts, exports, plans, channel context, and dispatch into calculator, knowledge, plot, export, and plan |
 | `src/calculator.rs` | Arithmetic parser used by the `calculate` and `plot` tools |
@@ -130,6 +132,8 @@ Reports do not use tools or memory. `GuildChat::report_input` selects up to the 
 ## Server documents
 
 [Operator guide](docs/rag.md). The MCP child owns one `rag::Store`. Explicit Data Leviathan additions in chat or forum threads reach the private `knowsphere/documents` method. Prefix commands such as `!knowsphere rag add` run only outside eligible forum threads. The handler verifies the channel and current Discord guild and member records for owner or Administrator permission before any management action. A failed lookup denies the command. Management is absent from both model catalogs.
+
+For a [PDF upload](docs/rag.md#pdf-imports), the parent downloads up to 8 MiB from Discord. `DocumentClient::publish` checks the PDF and calls `convert_to_markdown` on a short-lived local MarkItDown MCP server over stdio. Only a host-built PDF data URI goes to this tool. The converter inherits a limited process environment and is absent from both model catalogs. A semaphore limits conversion to one process at a time. The parent checks the extracted Markdown against the 256 KiB text budget before making the existing publication call. Line references identify the extracted Markdown. The original filename and Discord message ID remain the source for citations, replacement, and removal.
 
 The child stores a JSON object per guild in `.knownsphere_rag/<guild_id>.json`. Each filename maps to its UTF-8 text, Discord channel and message IDs, and a `note` flag that defaults to false on legacy rows. A typed entry uses `qa-<message_id>.md`. Each server can have 16 uploads and 64 typed notes. A note is limited to 4,096 characters and 32 passages. Identical typed notes reuse their first source. Only the host supplies those IDs. Filenames are keys and never form disk paths. The service rebuilds in-memory indexes on first access and evicts idle guilds using recency, a 16-guild target and a 256 MiB estimated allocation budget. A per-guild lock protects reads and writes. Publication becomes visible after the temporary file is renamed.
 

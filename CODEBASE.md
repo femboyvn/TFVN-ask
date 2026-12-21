@@ -110,7 +110,7 @@ Plan continuations, earlier questions loaded by button ID, Markdown revisions an
 1. System prompt (`SYSTEM_PROMPT`) with a host channel note appended. `age_restricted` comes from the channel's Discord age-restricted flag. Threads, including forum posts, use the parent channel. A failed lookup stays closed. Explicit adult conversation is allowed only when that flag is true. Sexual content about minors stays forbidden in every channel. Channel name and topic are labels, not permission.
 2. `memory_context` for this guild, user, and channel. When memory is on and no history override is passed, stored requester-only history is included (at most 10 messages).
 3. Saved preferences as a user message labeled untrusted data, when memory is on and any field is set.
-4. Memory-router notes, when present.
+4. Memory-router notes, when present. The notes omit duplicate preference data so the chat model gets one current profile after all memory calls.
 5. For an explicit server question, any [server document results](#server-documents) as untrusted data, then the unchanged member prompt.
 6. Up to four model rounds with `chat_tools`. Each round may contain at most four tool calls. Tool errors are returned to the model as `{"error":...}`. When the model calls `channel_context`, the parent replaces the arguments with the facts resolved for this turn. A finished answer that used `weather` and omitted the word `open-meteo` gets an Open-Meteo line appended.
 7. `retry_in_order` runs the attempts for this call. A chat answer passes one `provider/model` label, so `pinned_attempt` makes a single call. An empty completion is tried again on that same pair, up to three times. If a tool already attached choices, a chart, or a file, that result is sent without a caption. If the pair is still empty, the same model is tried on the next endpoint that lists it. A bare model name, used by the memory router and forum titles, still walks `EndpointSet::attempts`: the preferred model on each endpoint that lists it, then the other configured models, at most four attempts. `FALLBACK_MODEL`, set to `provider/model`, replaces that other-model walk with that one pair. Transport failures, HTTP errors, empty completions, and tool-loop failures try the next attempt when more than one was listed. Chat tools are read-only, so a failed attempt starts again from the original messages. If the stored label is no longer configured, the bot logs that and uses only the first default attempt.
@@ -157,6 +157,20 @@ The host resolves markers like `[[doc:K1]]` to `[K1]` with a filename, line rang
 
 ## Memory router
 
+Members can ask KnownSphere to save a detail in their own words. Only an explicit request in the latest typed message can change long-term memory. Saved details follow that member across channels in the same server and survive `!knowsphere new`. The bot uses a saved reply language by default. A language requested for one answer takes precedence.
+
+| What a member can say | Effect |
+| --- | --- |
+| `KnownSphere, remember my Atlas project has a working demo.` | Save Atlas and its latest progress. |
+| `KnownSphere, update my saved progress on Atlas to “tests passing”.` | Replace the previous progress note on Atlas. |
+| `KnownSphere, forget just the progress on Atlas.` | Keep the project name and clear its note. |
+| `KnownSphere, forget my Atlas project.` | Remove Atlas and its progress. |
+| `KnownSphere, remember my goal is to learn SQL and I know Rust.` | Save a learning goal and a skill. |
+| `KnownSphere, remember I prefer replies in Vietnamese.` | Save the preferred reply language. |
+| `KnownSphere, what do you remember about me?` | Show the current saved details in the channel. |
+
+Removing a single detail changes the saved profile. It leaves recent chat history and Discord messages intact. Asking the bot to forget everything or turn memory off also clears that member's stored chat history in this server.
+
 `route_memory` sends a standalone nickname request such as `Call me River` or `Gọi tôi là Mộc` directly through the scoped `memory_update` tool. The same validation and opt-out apply. For forum chat, `ChatPrompt::Forum` resolves the latest speaker label after loading the updated preferences. Earlier messages retain their original labels.
 
 Other requests use a separate completion with `MEMORY_ROUTER_PROMPT` and the public memory tools. It reads at most six tool calls. `memory_forget` and `memory_off` set `skip_history`, and later calls in that batch are skipped. The router runs on the default model, using the same endpoint retry order. The client supplies the guild and user IDs so the model cannot address another member. A router failure still produces a chat reply, with a note that no memory action was confirmed.
@@ -165,7 +179,7 @@ Public tools and their effects:
 
 | Tool | Effect |
 | --- | --- |
-| `memory_update` | Apply up to six validated changes. No-op if memory is off. |
+| `memory_update` | Apply up to six changes together. If any change fails validation, the whole call fails. Memory off prevents saving. |
 | `memory_status` | Return `enabled` and the stored preferences. |
 | `memory_forget` | Delete preferences if memory is on. If it is off, keep it off. Erase this member's history in this guild. |
 | `memory_off` | Store `enabled: false`, clear preferences, erase this member's history in this guild. |
@@ -193,7 +207,7 @@ Each history is an array of alternating `user` and `assistant` messages with non
 
 `MEMORY_STORE_PATH` defaults to `.knownsphere_memories.json`. Keys are `{guild}:{user}` of decimal snowflakes. Each value is `{enabled, preferences}`. Missing `preferences` is allowed so an older `{enabled:false}` file still opts the member out. Absence of a row means memory is on.
 
-Preference limits:
+### Preference limits
 
 | Field | Actions | Max |
 | --- | --- | --- |
@@ -201,8 +215,17 @@ Preference limits:
 | `pronouns` | set, remove | 50 |
 | `interest` | add, remove | 80 each, at most 10, case-insensitive uniqueness |
 | `reply_style` | set, remove | 120 |
+| `preferred_language` | set, remove | 40 |
+| `skill` | add, remove | 80 each, at most 10 |
+| `learning_goal` | add, remove | 120 each, at most 5 |
+| `project` | add, remove | 80 per name, at most 5 projects |
+| `project_progress` | set, remove | 200 per note, one per project |
 
-`validate_memory_value` rejects empty strings, ASCII controls, the private-data regex (URLs, mentions, five-digit runs), and the sensitive-topic regex (sexual, medical, self-harm, politics, religion, trauma, abuse, address, phone, email).
+The new fields are optional. Existing JSON files need no migration. Lists use case-insensitive matching and preserve the first spelling. A change that would exceed a list limit fails without evicting another item. The store keeps `skills` and `learning_goals` as string arrays and `projects` as an array of objects with a `name` and optional `progress`.
+
+For a `project` change, pass the project name in `value`. Adding an existing project keeps its progress. For `project_progress`, pass the name in `project` and the new note in `value`. Setting progress creates the project if needed. Removing progress requires only the name in `project` alongside the field and action.
+
+`validate_memory_value` checks both saved files and incoming updates. It rejects empty strings, control characters, URLs, mentions, five-digit runs, common credential assignments and sensitive terms. Name and progress text go through the same checks.
 
 ## Chat tools
 

@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const MAX_HISTORY_MESSAGES: usize = 10;
+const MAX_INTERESTS: usize = 10;
+const MAX_SKILLS: usize = 10;
+const MAX_LEARNING_GOALS: usize = 5;
+const MAX_PROJECTS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -296,6 +300,13 @@ fn trim_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Project {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,14 +317,84 @@ pub struct Preferences {
     pub interests: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_language: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub learning_goals: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub skills: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    projects: Vec<Project>,
 }
 
 impl Preferences {
     pub fn is_empty(&self) -> bool {
-        self.nickname.is_none()
-            && self.pronouns.is_none()
-            && self.interests.is_empty()
-            && self.reply_style.is_none()
+        self == &Self::default()
+    }
+
+    fn apply(&mut self, change: &MemoryChange) {
+        let remove = change.action == "remove";
+        let value = || (!remove).then(|| change.value.clone());
+        match change.field.as_str() {
+            "nickname" => self.nickname = value(),
+            "pronouns" => self.pronouns = value(),
+            "reply_style" => self.reply_style = value(),
+            "preferred_language" => self.preferred_language = value(),
+            "interest" => update_list(&mut self.interests, &change.value, remove),
+            "skill" => update_list(&mut self.skills, &change.value, remove),
+            "learning_goal" => update_list(&mut self.learning_goals, &change.value, remove),
+            "project" | "project_progress" => {
+                let name = change.project.as_deref().unwrap_or(&change.value);
+                let key = name.to_lowercase();
+                let index = self
+                    .projects
+                    .iter()
+                    .position(|p| p.name.to_lowercase() == key);
+                if let Some(index) = index {
+                    if change.field == "project_progress" {
+                        self.projects[index].progress = value();
+                    } else if remove {
+                        self.projects.remove(index);
+                    }
+                } else if !remove {
+                    self.projects.push(Project {
+                        name: name.to_owned(),
+                        progress: (change.field == "project_progress")
+                            .then(|| change.value.clone()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_limits(&self) -> Result<(), String> {
+        for (name, count, limit) in [
+            ("interests", self.interests.len(), MAX_INTERESTS),
+            ("skills", self.skills.len(), MAX_SKILLS),
+            (
+                "learning goals",
+                self.learning_goals.len(),
+                MAX_LEARNING_GOALS,
+            ),
+            ("projects", self.projects.len(), MAX_PROJECTS),
+        ] {
+            if count > limit {
+                return Err(format!(
+                    "No changes saved. You can keep up to {limit} {name}. Remove one first."
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn update_list(items: &mut Vec<String>, value: &str, remove: bool) {
+    let key = value.to_lowercase();
+    if remove {
+        items.retain(|item| item.to_lowercase() != key);
+    } else if !items.iter().any(|item| item.to_lowercase() == key) {
+        items.push(value.to_owned());
     }
 }
 
@@ -352,45 +433,34 @@ impl MemoryStore {
             .unwrap_or_default()
     }
 
-    pub fn apply(&mut self, key: &str, changes: &[MemoryChange]) -> io::Result<()> {
+    pub fn apply(&mut self, key: &str, changes: &[MemoryChange]) -> Result<(), String> {
         if !self.is_enabled(key) || changes.is_empty() {
             return Ok(());
         }
-        let entry = self
-            .entries
-            .entry(key.to_owned())
-            .or_insert_with(|| MemoryEntry {
-                enabled: true,
-                preferences: Preferences::default(),
-            });
-        let before = entry.preferences.clone();
+        let mut preferences = self.preferences(key);
         for change in changes {
-            let preferences = &mut entry.preferences;
-            match (change.field.as_str(), change.action.as_str()) {
-                ("interest", "add") => {
-                    if preferences.interests.len() < 10
-                        && !preferences
-                            .interests
-                            .iter()
-                            .any(|item| item.to_lowercase() == change.value.to_lowercase())
-                    {
-                        preferences.interests.push(change.value.clone());
-                    }
-                }
-                ("interest", "remove") => preferences
-                    .interests
-                    .retain(|item| item.to_lowercase() != change.value.to_lowercase()),
-                ("nickname", "set") => preferences.nickname = Some(change.value.clone()),
-                ("nickname", "remove") => preferences.nickname = None,
-                ("pronouns", "set") => preferences.pronouns = Some(change.value.clone()),
-                ("pronouns", "remove") => preferences.pronouns = None,
-                ("reply_style", "set") => preferences.reply_style = Some(change.value.clone()),
-                ("reply_style", "remove") => preferences.reply_style = None,
-                _ => {}
-            }
+            preferences.apply(change);
         }
-        if entry.preferences != before {
-            save_json(&self.path, &self.entries)?;
+        preferences.check_limits()?;
+        if self
+            .entries
+            .get(key)
+            .map_or(preferences.is_empty(), |e| e.preferences == preferences)
+        {
+            return Ok(());
+        }
+        let previous = self.entries.insert(
+            key.to_owned(),
+            MemoryEntry {
+                enabled: true,
+                preferences,
+            },
+        );
+        if let Err(error) = save_json(&self.path, &self.entries) {
+            self.entries.remove(key);
+            self.entries
+                .extend(previous.map(|entry| (key.to_owned(), entry)));
+            return Err(format!("Could not save preferences: {error}"));
         }
         Ok(())
     }
@@ -437,8 +507,8 @@ fn memory_entry(key: &str, value: &Value) -> Option<MemoryEntry> {
     }
     let enabled = value.get("enabled").and_then(Value::as_bool)?;
     let preferences = match value.get("preferences") {
-        Some(Value::Object(raw)) => preferences_from_fields(raw),
-        None => Preferences::default(),
+        Some(Value::Object(raw)) if enabled => preferences_from_fields(raw),
+        None | Some(Value::Object(_)) => Preferences::default(),
         _ => return None,
     };
     Some(MemoryEntry {
@@ -448,27 +518,45 @@ fn memory_entry(key: &str, value: &Value) -> Option<MemoryEntry> {
 }
 
 fn preferences_from_fields(raw: &serde_json::Map<String, Value>) -> Preferences {
-    let mut preferences = Preferences::default();
-    for field in ["nickname", "pronouns", "reply_style"] {
-        if let Some(clean) = validate_memory_value(field, raw.get(field).unwrap_or(&Value::Null)) {
-            assign_preference(&mut preferences, field, clean);
+    let scalar = |field: &str| validate_memory_value(field, raw.get(field)?);
+    let list = |key: &str, field: &str, limit| {
+        let mut values = Vec::new();
+        if let Some(items) = raw.get(key).and_then(Value::as_array) {
+            for item in items.iter().take(limit) {
+                if let Some(value) = validate_memory_value(field, item) {
+                    update_list(&mut values, &value, false);
+                }
+            }
+        }
+        values
+    };
+    let mut projects = Vec::new();
+    if let Some(items) = raw.get("projects").and_then(Value::as_array) {
+        for item in items.iter().take(MAX_PROJECTS) {
+            let Some(name) = validate_memory_value("project", &item["name"]) else {
+                continue;
+            };
+            let key = name.to_lowercase();
+            if !projects
+                .iter()
+                .any(|p: &Project| p.name.to_lowercase() == key)
+            {
+                projects.push(Project {
+                    name,
+                    progress: validate_memory_value("project_progress", &item["progress"]),
+                });
+            }
         }
     }
-    if let Some(interests) = raw.get("interests").and_then(Value::as_array) {
-        preferences.interests = interests
-            .iter()
-            .take(10)
-            .filter_map(|item| validate_memory_value("interest", item))
-            .collect();
-    }
-    preferences
-}
-
-fn assign_preference(preferences: &mut Preferences, field: &str, clean: String) {
-    match field {
-        "nickname" => preferences.nickname = Some(clean),
-        "pronouns" => preferences.pronouns = Some(clean),
-        _ => preferences.reply_style = Some(clean),
+    Preferences {
+        nickname: scalar("nickname"),
+        pronouns: scalar("pronouns"),
+        reply_style: scalar("reply_style"),
+        preferred_language: scalar("preferred_language"),
+        interests: list("interests", "interest", MAX_INTERESTS),
+        learning_goals: list("learning_goals", "learning_goal", MAX_LEARNING_GOALS),
+        skills: list("skills", "skill", MAX_SKILLS),
+        projects,
     }
 }
 
@@ -488,21 +576,27 @@ fn sensitive_regex() -> &'static Regex {
 
 fn private_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)https?://|www\.|@|<[@#]|\b\d{5,}\b").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)https?://|www\.|@|<[@#]|\b\d{5,}\b|\b(?:password|api[_ -]?key|access[_ -]?token|private[_ -]?key)\s*(?:[:=]|is\b)").unwrap()
+    })
 }
 
 fn validate_memory_value(field: &str, value: &Value) -> Option<String> {
     let limit = match field {
-        "nickname" => 40,
+        "nickname" | "preferred_language" => 40,
         "pronouns" => 50,
-        "interest" => 80,
-        "reply_style" => 120,
+        "interest" | "skill" | "project" => 80,
+        "reply_style" | "learning_goal" => 120,
+        "project_progress" => 200,
         _ => return None,
     };
-    let text = value.as_str()?.trim();
+    let text = value.as_str()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let text = text.trim();
     if text.is_empty()
         || text.chars().count() > limit
-        || text.chars().any(|c| (c as u32) < 32)
         || private_regex().is_match(text)
         || sensitive_regex().is_match(text)
     {
@@ -513,9 +607,47 @@ fn validate_memory_value(field: &str, value: &Value) -> Option<String> {
 
 #[derive(Clone, Debug)]
 pub struct MemoryChange {
-    pub field: String,
-    pub action: String,
-    pub value: String,
+    field: String,
+    action: String,
+    value: String,
+    project: Option<String>,
+}
+
+fn parse_memory_change(item: &Value) -> Option<MemoryChange> {
+    let item = item.as_object()?;
+    if item
+        .keys()
+        .any(|key| !matches!(key.as_str(), "field" | "action" | "project" | "value"))
+    {
+        return None;
+    }
+    let field = item.get("field")?.as_str()?;
+    let action = item.get("action")?.as_str()?;
+    let project = match (field, item.get("project")) {
+        ("project_progress", Some(name)) => Some(validate_memory_value("project", name)?),
+        ("project_progress", None) | (_, Some(_)) => return None,
+        _ => None,
+    };
+    let list = match field {
+        "interest" | "skill" | "learning_goal" | "project" => true,
+        "nickname" | "pronouns" | "reply_style" | "preferred_language" | "project_progress" => {
+            false
+        }
+        _ => return None,
+    };
+    let value = match (list, action) {
+        (true, "add" | "remove") | (false, "set") => {
+            validate_memory_value(field, item.get("value")?)?
+        }
+        (false, "remove") if item.get("value").is_none_or(Value::is_string) => String::new(),
+        _ => return None,
+    };
+    Some(MemoryChange {
+        field: field.to_owned(),
+        action: action.to_owned(),
+        value,
+        project,
+    })
 }
 
 pub fn parse_memory_changes(text: &str) -> Vec<MemoryChange> {
@@ -528,29 +660,14 @@ pub fn parse_memory_changes(text: &str) -> Vec<MemoryChange> {
     items
         .iter()
         .take(6)
-        .filter_map(|item| {
-            let field = item.get("field")?.as_str()?;
-            let action = item.get("action")?.as_str()?;
-            let value = match (field, action) {
-                ("interest", "add" | "remove")
-                | ("nickname" | "pronouns" | "reply_style", "set") => {
-                    validate_memory_value(field, item.get("value")?)?
-                }
-                ("nickname" | "pronouns" | "reply_style", "remove") => String::new(),
-                _ => return None,
-            };
-            Some(MemoryChange {
-                field: field.to_owned(),
-                action: action.to_owned(),
-                value,
-            })
-        })
+        .filter_map(parse_memory_change)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("knowsphere-{}-{name}", std::process::id()))
@@ -570,6 +687,213 @@ mod tests {
         assert!(!reopened.rows.contains_key("1:11:2"));
         assert_eq!(reopened.rows["2:10:2"].legacy_history.len(), 2);
         let _ = fs::remove_file(file);
+    }
+
+    fn update_and_reload(file: &Path, changes: Value) -> Preferences {
+        let mut store = MemoryStore::load(file.to_owned());
+        let changes = parse_memory_changes(&json!({"changes": changes}).to_string());
+        store.apply("1:2", &changes).unwrap();
+        MemoryStore::load(file.to_owned()).preferences("1:2")
+    }
+
+    #[test]
+    fn goals_skills_and_language_survive_restart_and_can_be_changed_individually() {
+        let file = path("learning-preferences.json");
+        fs::write(
+            &file,
+            r#"{"1:2":{"enabled":true,"preferences":{"nickname":"Momo"}}}"#,
+        )
+        .unwrap();
+        let saved = update_and_reload(
+            &file,
+            json!([
+                {"field":"preferred_language","action":"set","value":" Tiếng Việt "},
+                {"field":"learning_goal","action":"add","value":"Learn async Rust"},
+                {"field":"learning_goal","action":"add","value":"learn ASYNC rust"},
+                {"field":"skill","action":"add","value":"Python"},
+                {"field":"skill","action":"add","value":"PYTHON"},
+                {"field":"skill","action":"add","value":"Guitar"}
+            ]),
+        );
+        assert_eq!(saved.preferred_language.as_deref(), Some("Tiếng Việt"));
+        assert_eq!(saved.learning_goals, ["Learn async Rust"]);
+        assert_eq!(saved.skills, ["Python", "Guitar"]);
+
+        let saved = update_and_reload(
+            &file,
+            json!([
+                {"field":"preferred_language","action":"set","value":"Thai"},
+                {"field":"learning_goal","action":"remove","value":"LEARN ASYNC RUST"},
+                {"field":"skill","action":"remove","value":"python"}
+            ]),
+        );
+        assert_eq!(
+            json!(saved),
+            json!({
+                "nickname":"Momo", "preferred_language":"Thai", "skills":["Guitar"]
+            })
+        );
+        let empty = update_and_reload(
+            &file,
+            json!([
+                {"field":"preferred_language","action":"remove"},
+                {"field":"skill","action":"remove","value":"Guitar"},
+                {"field":"nickname","action":"remove"}
+            ]),
+        );
+        fs::remove_file(file).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn project_updates_replace_only_the_named_projects_progress() {
+        let file = path("named-projects.json");
+        let _ = fs::remove_file(&file);
+        update_and_reload(
+            &file,
+            json!([
+                {"field":"project","action":"add","value":"Atlas"},
+                {"field":"project_progress","action":"set","project":"atlas","value":"First draft"},
+                {"field":"project_progress","action":"set","project":"Orion","value":"Design done"}
+            ]),
+        );
+        let saved = update_and_reload(
+            &file,
+            json!([
+                {"field":"project_progress","action":"set","project":" ATLAS ","value":"Tests pass"},
+                {"field":"project","action":"add","value":"ATLAS"}
+            ]),
+        );
+        assert!(!saved.is_empty());
+        assert_eq!(
+            json!(saved.projects),
+            json!([
+                {"name":"Atlas","progress":"Tests pass"}, {"name":"Orion","progress":"Design done"}
+            ])
+        );
+
+        let saved = update_and_reload(
+            &file,
+            json!([
+                {"field":"project_progress","action":"remove","project":"AtLaS"},
+                {"field":"project_progress","action":"remove","project":"Missing"},
+                {"field":"project","action":"remove","value":"orion"}
+            ]),
+        );
+        fs::remove_file(file).unwrap();
+        assert_eq!(json!(saved), json!({"projects":[{"name":"Atlas"}]}));
+    }
+
+    #[test]
+    fn richer_memory_checks_each_value_and_project_name_before_writing() {
+        for (field, action, limit) in [
+            ("preferred_language", "set", 40),
+            ("learning_goal", "add", 120),
+            ("skill", "add", 80),
+            ("project", "add", 80),
+            ("project_progress", "set", 200),
+        ] {
+            let accepts = |value: Value| {
+                let mut item = json!({"field":field,"action":action,"value":value});
+                if field == "project_progress" {
+                    item["project"] = Value::from("Atlas");
+                }
+                parse_memory_change(&item).is_some()
+            };
+            assert!(accepts(Value::from("é".repeat(limit))), "{field}");
+            for value in [
+                " ",
+                "a\nb",
+                "https://example.org",
+                "my email",
+                "<@7>",
+                "12345",
+                "trauma",
+                "api key: example",
+                "password = example",
+                "a\u{7f}b",
+            ] {
+                assert!(!accepts(Value::from(value)), "{field}");
+            }
+            assert!(!accepts(Value::from("é".repeat(limit + 1))), "{field}");
+            assert!(!accepts(Value::from(1)), "{field}");
+        }
+        let invalid = json!([
+            {"field":"project_progress","action":"set","value":"Tests pass"},
+            {"field":"project_progress","action":"set","project":"@name","value":"OK"},
+            {"field":"project_progress","action":"set","project":"Atlas"},
+            {"field":"project_progress","action":"remove","project":"https://example.org"},
+            {"field":"skill","action":"set","value":"Rust"},
+            {"field":"learning_goal","action":"remove"},
+            {"field":"project","action":"remove","value":"One","project":"Two"},
+            {"field":"project_progress","action":"remove","project":"One","user_id":8},
+            {"field":"project_progress","action":"remove","project":"One","value":false}
+        ]);
+        for item in invalid.as_array().unwrap() {
+            assert!(parse_memory_change(item).is_none());
+        }
+    }
+
+    #[test]
+    fn loaded_profiles_drop_invalid_details_and_ignore_stale_data_while_off() {
+        let file = path("profile-validation.json");
+        let profile = json!({
+            "preferred_language":"<@42>",
+            "skills":["  Rust ", "rust", "contact@example.org", false],
+            "learning_goals":["Learn to draw", "medical details", "x".repeat(121)],
+            "projects":[
+                {"name":"Atlas", "progress":"https://example.org"},
+                {"name":"ATLAS", "progress":"duplicate"},
+                {"name":"<@3>", "progress":"invalid name"},
+                {"name":"Orbit", "progress":"First draft"},
+                {"name":"x".repeat(81)}
+            ]
+        });
+        fs::write(
+            &file,
+            json!({
+                "1:2":{"enabled":true, "preferences":profile},
+                "1:3":{"enabled":false, "preferences":profile}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut store = MemoryStore::load(file.clone());
+        assert_eq!(
+            json!(store.preferences("1:2")),
+            json!({
+                "skills":["Rust"], "learning_goals":["Learn to draw"],
+                "projects":[{"name":"Atlas"},{"name":"Orbit","progress":"First draft"}]
+            })
+        );
+        assert!(!store.is_enabled("1:3"));
+        assert!(store.preferences("1:3").is_empty());
+        store.set_enabled("1:3", true).unwrap();
+        assert!(store.preferences("1:3").is_empty());
+        let _ = fs::remove_file(file);
+    }
+
+    #[test]
+    fn failed_preference_save_does_not_change_what_the_bot_recalls() {
+        let file = path("blocked-preferences.json");
+        let temp = path("blocked-preferences.json.tmp");
+        fs::write(
+            &file,
+            r#"{"1:2":{"enabled":true,"preferences":{"skills":["Rust"]}}}"#,
+        )
+        .unwrap();
+        let mut store = MemoryStore::load(file.clone());
+        fs::create_dir(&temp).unwrap();
+        let changes = parse_memory_changes(
+            r#"{"changes":[
+            {"field":"skill","action":"add","value":"Piano"}
+        ]}"#,
+        );
+        let result = store.apply("1:2", &changes);
+        fs::remove_dir(temp).unwrap();
+        fs::remove_file(file).unwrap();
+        assert!(result.is_err());
+        assert_eq!(store.preferences("1:2").skills, ["Rust"]);
     }
 
     #[test]

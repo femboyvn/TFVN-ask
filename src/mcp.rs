@@ -91,16 +91,17 @@ pub fn tools_list() -> Vec<Value> {
             "properties":{"message_id":{"type":"integer","minimum":1},"revision":{"type":["integer","null"]},"change":{"type":"object"},"label":{"type":"string"}},
             "required":["message_id","revision","change","label"]
         }), true),
-        tool("memory_update", "Save or remove a preference only when this member explicitly asks to remember, change, or remove it in their latest message. Only nickname, pronouns, interest, and reply style are allowed. Never save sensitive information.", json!({
-            "properties":{"changes":{"type":"array","maxItems":6,"items":{"type":"object","properties":{
-                "field":{"type":"string","enum":["nickname","pronouns","interest","reply_style"]},
+        tool("memory_update", "Only change this member's memory on an explicit request in their latest message. Never save sensitive information. Set or remove nickname, pronouns, reply_style or preferred_language. Add or remove an interest, skill, learning_goal or project by value. For project_progress, supply the project name in project and set its latest update in value, or remove just the update. Setting progress also saves the named project.", json!({
+            "properties":{"changes":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{
+                "field":{"type":"string","enum":["nickname","pronouns","interest","reply_style","preferred_language","learning_goal","skill","project","project_progress"]},
                 "action":{"type":"string","enum":["set","remove","add"]},
-                "value":{"type":"string"}
+                "value":{"type":"string","minLength":1,"maxLength":200,"description":"Required for set, add and removal of a list item. For project, use the project name."},
+                "project":{"type":"string","minLength":1,"maxLength":80,"description":"Required only for project_progress. Use the name given in the latest message."}
             },"required":["field","action"],"additionalProperties":false}}},
             "required":["changes"]
         }), false),
-        tool("memory_status", "Show whether memory is on and which preferences are saved for this member.", json!({}), false),
-        tool("memory_forget", "Erase this member's saved preferences and chat history in this server, keeping memory enabled. Use only when they explicitly ask to forget or erase memory.", json!({}), false),
+        tool("memory_status", "Show whether memory is on and which preferences, projects, progress, goals and skills are saved for this member.", json!({}), false),
+        tool("memory_forget", "Erase all of this member's saved preferences and chat history in this server without changing their opt-out. Only use for an explicit request to erase everything. For individual items use memory_update.", json!({}), false),
         tool("memory_off", "Erase this member's saved preferences and chat history and stop saving new ones. Use only when they explicitly ask to turn memory off.", json!({}), false),
         tool("memory_on", "Allow new preferences and chat history to be saved. Use only when the member explicitly asks to turn memory on.", json!({}), false),
     ];
@@ -227,9 +228,17 @@ impl MemoryServer {
                 if changes.is_empty() {
                     return Err("No valid preference changes supplied".into());
                 }
-                self.memories
-                    .apply(&member_key, &changes)
-                    .map_err(|e| e.to_string())?;
+                // A replacement can remove the old item and add the new one in one call.
+                if arguments["changes"]
+                    .as_array()
+                    .is_some_and(|items| items.len() != changes.len())
+                {
+                    return Err(
+                        "No changes saved. Use up to six valid, non-sensitive changes together."
+                            .into(),
+                    );
+                }
+                self.memories.apply(&member_key, &changes)?;
                 Ok(json!({"saved":true,"preferences":self.memories.preferences(&member_key)}))
             }
             "memory_status" => Ok(
@@ -1335,6 +1344,30 @@ mod tests {
     }
 
     #[test]
+    fn memory_router_can_address_projects_and_learning_preferences() {
+        let tools = model_tools_from_available(&tools_list(), PUBLIC_TOOLS, true).unwrap();
+        let update = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "memory_update")
+            .unwrap();
+        let item = &update["function"]["parameters"]["properties"]["changes"]["items"];
+        assert_eq!(item["additionalProperties"], false);
+        let properties = &item["properties"];
+        let fields = properties["field"]["enum"].as_array().unwrap();
+        for name in [
+            "project",
+            "project_progress",
+            "learning_goal",
+            "skill",
+            "preferred_language",
+        ] {
+            assert!(fields.contains(&json!(name)), "missing {name}");
+        }
+        assert_eq!(properties["project"]["type"], "string");
+        assert_eq!(properties["project"]["maxLength"], 80);
+    }
+
+    #[test]
     fn model_cannot_choose_another_members_scope() {
         let tools = model_tools_from_available(&tools_list(), PUBLIC_TOOLS, true).unwrap();
         assert_eq!(tools.len(), PUBLIC_TOOLS.len());
@@ -1448,6 +1481,133 @@ mod tests {
         );
         let _ = std::fs::remove_file(conversation_path);
         let _ = std::fs::remove_file(memory_path);
+    }
+
+    #[test]
+    fn long_term_memory_is_scoped_to_one_member_and_survives_channel_reset() {
+        let (conversations, memories) = temp_pair("long-term");
+        let load = || MemoryServer::new(conversations.clone(), memories.clone());
+        let mut server = load();
+        let member = json!({"guild_id":1,"user_id":2,"channel_id":10});
+        let changes = json!({
+            "guild_id":1,"user_id":2,
+            "changes":[
+                {"field":"preferred_language","action":"set","value":"Thai"},
+                {"field":"skill","action":"add","value":"Rust"},
+                {"field":"learning_goal","action":"add","value":"Learn SQL"},
+                {"field":"project_progress","action":"set","project":"Atlas","value":"Draft ready"}
+            ]
+        });
+        let expected = json!({
+            "preferred_language":"Thai", "skills":["Rust"], "learning_goals":["Learn SQL"],
+            "projects":[{"name":"Atlas","progress":"Draft ready"}]
+        });
+        assert_eq!(
+            server.call("memory_update", &changes).unwrap()["preferences"],
+            expected
+        );
+        server.call("conversation_reset", &member).unwrap();
+        let mut server = load();
+        assert_eq!(
+            server.call("memory_status", &member).unwrap()["preferences"],
+            expected
+        );
+        for (guild, user, want) in [(1, 2, expected), (1, 3, json!({})), (2, 2, json!({}))] {
+            let scope = json!({"guild_id":guild,"user_id":user,"channel_id":11});
+            assert_eq!(
+                server.call("memory_context", &scope).unwrap()["preferences"],
+                want
+            );
+        }
+        server.call("memory_forget", &member).unwrap();
+        assert_eq!(
+            load().call("memory_status", &member).unwrap()["preferences"],
+            json!({})
+        );
+        server.call("memory_update", &changes).unwrap();
+        server.call("memory_off", &member).unwrap();
+        let mut server = load();
+        assert_eq!(
+            server.call("memory_update", &changes).unwrap()["saved"],
+            false
+        );
+        server.call("memory_on", &member).unwrap();
+        assert_eq!(
+            server.call("memory_context", &member).unwrap()["preferences"],
+            json!({})
+        );
+        let _ = std::fs::remove_file(conversations);
+        let _ = std::fs::remove_file(memories);
+    }
+
+    #[test]
+    fn invalid_goal_replacement_keeps_the_existing_goal() {
+        let (conversations, memories) = temp_pair("goal-edit");
+        let mut server = MemoryServer::new(conversations, memories.clone());
+        let member = json!({"guild_id":1,"user_id":2});
+        server
+            .call(
+                "memory_update",
+                &json!({
+                    "guild_id":1,"user_id":2,"changes":[
+                        {"field":"learning_goal","action":"add","value":"Learn SQL"}
+                    ]
+                }),
+            )
+            .unwrap();
+        let edit = server.call(
+            "memory_update",
+            &json!({
+                "guild_id":1,"user_id":2,"changes":[
+                    {"field":"learning_goal","action":"remove","value":"Learn SQL"},
+                    {"field":"learning_goal","action":"add","value":"https://example.org"}
+                ]
+            }),
+        );
+        let status = server.call("memory_status", &member).unwrap();
+        let _ = std::fs::remove_file(memories);
+        assert!(edit.is_err());
+        assert_eq!(
+            status["preferences"]["learning_goals"],
+            json!(["Learn SQL"])
+        );
+    }
+
+    #[test]
+    fn full_lists_refuse_new_items_but_allow_progress_and_removals() {
+        let (conversations, memories) = temp_pair("profile-limits");
+        let mut server = MemoryServer::new(conversations, memories.clone());
+        let mut update = |changes: Value| {
+            server.call(
+                "memory_update",
+                &json!({"guild_id":1, "user_id":2, "changes":changes}),
+            )
+        };
+        for (field, limit) in [("project", 5), ("learning_goal", 5), ("skill", 10)] {
+            let add = |value: &str| json!([{"field":field,"action":"add","value":value}]);
+            for i in 0..limit {
+                update(add(&format!("Item {i}"))).unwrap();
+            }
+            assert!(update(add("Extra")).is_err());
+            update(add("ITEM 0")).unwrap();
+        }
+        assert!(update(json!([
+            {"field":"project_progress","action":"set","project":"Extra","value":"Draft"}
+        ]))
+        .is_err());
+        let result = update(json!([
+            {"field":"project_progress","action":"set","project":"item 0","value":"Revised"},
+            {"field":"learning_goal","action":"remove","value":"Item 0"},
+            {"field":"learning_goal","action":"add","value":"Extra"}
+        ]))
+        .unwrap();
+        let _ = std::fs::remove_file(memories);
+        assert_eq!(result["preferences"]["projects"][0]["progress"], "Revised");
+        assert_eq!(
+            result["preferences"]["projects"].as_array().unwrap().len(),
+            5
+        );
+        assert_eq!(result["preferences"]["learning_goals"][4], "Extra");
     }
 
     #[test]

@@ -502,6 +502,7 @@ enum PlanRequest {
 struct Config {
     discord_token: String,
     endpoints: endpoints::EndpointSet,
+    web_search_timeout: Duration,
     command_prefix: String,
     wake_names: Vec<String>,
     forum_channel: Option<ChannelId>,
@@ -586,6 +587,9 @@ impl Config {
         Ok(Self {
             discord_token,
             endpoints,
+            web_search_timeout: web_search::parse_timeout(
+                env::var("WEB_SEARCH_TIMEOUT_SECONDS").ok().as_deref(),
+            )?,
             command_prefix: env::var("COMMAND_PREFIX")
                 .unwrap_or_else(|_| "!knowsphere".into())
                 .trim()
@@ -1744,33 +1748,18 @@ impl State {
         attempt: &endpoints::Attempt,
         round: &mut ChatToolRound,
     ) -> Result<Value, String> {
+        let timeout = self.config.web_search_timeout;
         if name == "web_search" {
             let query = web_search::parse_query(arguments)?;
             round.web_searched = true;
-            let value = web_search::fetch(
-                &self.http,
-                &attempt.url,
-                &attempt.api_key,
-                &attempt.model,
-                &query,
-            )
-            .await?;
+            let value = web_search::fetch(&self.http, attempt, &query, timeout).await?;
             round.web_sources = web_search::cited_sources(&value);
             return Ok(value);
         }
         let request = research::parse(arguments)?;
         round.web_searched = true;
-        let [left, right] = request.queries.each_ref().map(|query| {
-            web_search::fetch(
-                &self.http,
-                &attempt.url,
-                &attempt.api_key,
-                &attempt.model,
-                query,
-            )
-        });
-        let (first, second) = tokio::join!(left, right);
-        let value = research::merge(&request.question, [first, second])?;
+        let outcomes = web_search::fetch_pair(&self.http, attempt, &request.queries, timeout).await;
+        let value = research::merge(&request.question, outcomes)?;
         round.web_sources = research::cited_sources(&value);
         round.research_note = research::quality_note(&value);
         Ok(value)
@@ -8316,6 +8305,7 @@ mod tests {
             config: Config {
                 discord_token: "test-token".to_owned(),
                 endpoints: endpoints::set_for_test(base_url, "demo"),
+                web_search_timeout: web_search::parse_timeout(None).unwrap(),
                 command_prefix: "!knowsphere".to_owned(),
                 wake_names: parse_wake_names("KnownSphere,TransGPT").unwrap(),
                 forum_channel: None,
@@ -10796,6 +10786,54 @@ Can you show me the answer key?",
         assert_eq!(counts, (1, 0, 1));
         assert_eq!(state.tool_metrics.counts("unknown"), (0, 0, 1));
         assert_eq!(state.tool_metrics.counts("private tool name"), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn research_returns_sources_while_the_other_search_is_stalled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (state, _files) = test_state(&base).await;
+        let attempt = state.attempts_for(None).into_iter().next().unwrap();
+        let mut round = ChatToolRound::default();
+        let call = json!({"function":{
+            "name":"research",
+            "arguments":r#"{"question":"What changed?","queries":["report","audit"]}"#
+        }});
+        let server = async {
+            let mut stalled = None;
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let body = read_model_request(&mut socket).await.unwrap();
+                if body["input"] == "report" {
+                    stalled = Some(socket);
+                } else {
+                    let answer = json!({"output":[{
+                        "type":"web_search_call",
+                        "action":{"sources":["https://example.org/audit"]}
+                    }]});
+                    send_model_response(&mut socket, 200, &answer.to_string()).await;
+                }
+            }
+            // Hold the first query open until the client cancels it.
+            let mut socket = stalled.unwrap();
+            let _ = socket.read(&mut [0]).await;
+        };
+        let facts = facts();
+        let lookup = state.one_tool_content(&call, &attempt, &facts, &mut round);
+        let (content, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(lookup, server)
+        })
+        .await
+        .expect("a stalled search should not hold up usable sources");
+        let result: Value = serde_json::from_str(&content.unwrap()).unwrap();
+        assert_eq!(result["coverage"]["successful_queries"], 1);
+        assert_eq!(result["findings"][0]["query"], "audit");
+        assert_eq!(result["errors"][0], "Web search timed out.");
+        let payload = json!({"choices":[{"message":{"content":"An update."}}]});
+        let reply = reply_with_credits(&payload, &round).unwrap();
+        assert!(reply.contains("https://example.org/audit"));
+        assert!(reply.contains("Only one of two searches"));
+        assert_eq!(state.tool_metrics.counts("research"), (0, 1, 0));
     }
 
     #[tokio::test]

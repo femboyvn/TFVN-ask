@@ -262,9 +262,11 @@ The parent stages schedule changes until the chat attempt succeeds. It stores sc
 
 Named zones such as `America/New_York` use Jiff and the host's zoneinfo database. The Docker image installs `tzdata`. Windows builds bundle the time-zone database. Recurring schedules follow the local clock. A skipped time moves forward by the size of the gap for that occurrence. A repeated time runs once at the first occurrence.
 
-Skill HTTP calls time out after 10 seconds. Web search uses 25 seconds on the current chat endpoint. Research runs two of those searches at the same time and still counts as that reply's one web search. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The forum conversation check has a separate three-second total timeout. The MCP client allows 30 seconds for each RPC after a tool slot becomes available.
+Skill HTTP calls time out after 10 seconds. Web search on the current chat endpoint has a separate 60-second timeout by default. Set `WEB_SEARCH_TIMEOUT_SECONDS` to a whole number from 1 to 300 to change it. Each chat attempt uses a 90-second read budget plus 10 seconds of client timeout. The router and forum titles use 30 seconds per attempt. The forum conversation check has a separate three-second total timeout. The MCP client allows 30 seconds for each RPC after a tool slot becomes available.
 
 ### Research evidence
+
+Research starts both queries in parallel and counts as one web search for the reply. Once one query returns usable sources, the bot waits up to five more seconds for the other, within its original timeout. A failed or empty search leaves the other query its full time. If only one succeeds, the reply includes its sources and a note that cross-checking was limited.
 
 Research compares the two queries after normalizing case and whitespace. When a search has direct citations, its findings keep those links and drop pages that were only consulted. The model sees the number of successful searches, searches with citations, and distinct cited hosts. The host flags different figures in otherwise matching single-number sentences. The model checks dates, scope, and meaning before discussing disagreements. Neither a host count nor a missing conflict flag establishes that a claim is correct.
 
@@ -306,6 +308,7 @@ Operator steps live in `docs/forum-chat.md`. Runtime behavior:
 | `OPENAI_API_KEY` | yes, unless the JSON config supplies keys | |
 | `OPENAI_MODEL` | no | `gpt-4o-mini`, or the first listed model when the JSON config is used and this variable is unset |
 | `FALLBACK_MODEL` | no | the other configured models, up to four attempts |
+| `WEB_SEARCH_TIMEOUT_SECONDS` | no | `60` for a single search or each parallel research query |
 | `OPENAI_API_BASE_URL` | no | `https://api.openai.com/v1` |
 | `OPENAI_BASE_URL` | no | fallback if `OPENAI_API_BASE_URL` is unset |
 | `OPENAI_PROVIDER` | no | host label, used only for the single env endpoint |

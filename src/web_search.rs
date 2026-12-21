@@ -1,14 +1,30 @@
 //! OpenAI Responses web search for the chat endpoint that is answering this turn.
 
+use crate::endpoints::Attempt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+const SECOND_SEARCH_GRACE: Duration = Duration::from_secs(5);
+const TIMED_OUT: &str = "Web search timed out.";
 const MAX_QUERY_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 800;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_RESULTS: usize = 5;
+
+pub fn parse_timeout(seconds: Option<&str>) -> Result<Duration, String> {
+    let Some(seconds) = seconds else {
+        return Ok(DEFAULT_TIMEOUT);
+    };
+    seconds
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|seconds| (1..=300).contains(seconds))
+        .map(Duration::from_secs)
+        .ok_or_else(|| "WEB_SEARCH_TIMEOUT_SECONDS must be a whole number from 1 to 300.".into())
+}
 
 pub fn parse_query(arguments: &Value) -> Result<String, String> {
     let object = arguments
@@ -54,28 +70,21 @@ pub fn request_body(model: &str, query: &str) -> Value {
 
 pub async fn fetch(
     client: &Client,
-    chat_url: &str,
-    api_key: &str,
-    model: &str,
+    attempt: &Attempt,
     query: &str,
+    timeout: Duration,
 ) -> Result<Value, String> {
-    let url = responses_url(chat_url)?;
-    let body = request_body(model, query);
+    let url = responses_url(&attempt.url)?;
+    let body = request_body(&attempt.model, query);
     let pending = async {
         let response = client
             .post(&url)
-            .bearer_auth(api_key)
-            .timeout(SEARCH_TIMEOUT)
+            .bearer_auth(&attempt.api_key)
+            .timeout(timeout)
             .json(&body)
             .send()
             .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    "Web search timed out.".to_owned()
-                } else {
-                    "Could not reach web search on this endpoint.".to_owned()
-                }
-            })?;
+            .map_err(request_error)?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err("Web search is not available on this endpoint.".into());
@@ -83,15 +92,50 @@ pub async fn fetch(
         if !status.is_success() {
             return Err(crate::endpoint_status_error(status));
         }
-        let payload = response
-            .json::<Value>()
-            .await
-            .map_err(|_| "Web search returned invalid data".to_owned())?;
+        let payload = response.json::<Value>().await.map_err(request_error)?;
         parse_response(&payload, query)
     };
-    match tokio::time::timeout(SEARCH_TIMEOUT, pending).await {
-        Ok(result) => result,
-        Err(_) => Err("Web search timed out.".into()),
+    tokio::time::timeout(timeout, pending)
+        .await
+        .unwrap_or_else(|_| Err(TIMED_OUT.into()))
+}
+
+fn request_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        TIMED_OUT.into()
+    } else if error.is_decode() {
+        "Web search returned invalid data".into()
+    } else {
+        "Could not reach web search on this endpoint.".into()
+    }
+}
+
+pub async fn fetch_pair(
+    client: &Client,
+    attempt: &Attempt,
+    queries: &[String; 2],
+    timeout: Duration,
+) -> [Result<Value, String>; 2] {
+    let [left, right] = queries
+        .each_ref()
+        .map(|query| fetch(client, attempt, query, timeout));
+    tokio::pin!(left, right);
+    let (first, pending, left_first) = tokio::select! {
+        result = &mut left => (result, right, true),
+        result = &mut right => (result, left, false),
+    };
+    // Keep the original deadline on the in-flight request, even during the grace period.
+    let second = if first.is_ok() {
+        tokio::time::timeout(SECOND_SEARCH_GRACE, pending)
+            .await
+            .unwrap_or_else(|_| Err(TIMED_OUT.into()))
+    } else {
+        pending.await
+    };
+    if left_first {
+        [first, second]
+    } else {
+        [second, first]
     }
 }
 
@@ -250,6 +294,47 @@ fn clip(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_timeout_defaults_to_a_minute_and_accepts_bounded_seconds() {
+        assert_eq!(parse_timeout(None).unwrap(), Duration::from_secs(60));
+        for (raw, seconds) in [("1", 1), (" 90 ", 90), ("300", 300)] {
+            assert_eq!(
+                parse_timeout(Some(raw)).unwrap(),
+                Duration::from_secs(seconds)
+            );
+        }
+        for raw in ["", "0", "-1", "1.5", "301", "long"] {
+            assert!(parse_timeout(Some(raw)).is_err(), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_that_stalls_after_the_headers_is_a_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let attempt = crate::endpoints::set_for_test(&base, "demo")
+            .pinned_attempt("local/demo")
+            .unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let lookup = fetch(&client, &attempt, "news", Duration::from_millis(200));
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            crate::tests::read_http_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            result = lookup => assert_eq!(result.unwrap_err(), "Web search timed out."),
+            _ = serve => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("ignored search timeout"),
+        }
+    }
 
     #[test]
     fn query_accepts_trimmed_text_and_rejects_bad_arguments() {

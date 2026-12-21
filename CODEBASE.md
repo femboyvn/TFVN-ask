@@ -338,7 +338,30 @@ To retouch a photo, attach one PNG, JPEG, or WebP of at most 5 MiB and ask Known
 
 For a reference-style retouch, attach the original first and the style reference second, or reply directly to the original and attach the style reference. Ask KnownSphere to retouch the original using the reference and describe the desired changes. Review both filenames before pressing **Retouch**. Both images go to GPT-6.2 Sol for analysis and to Sunburst for the edit. Each may be a PNG, JPEG, or WebP up to 5 MiB.
 
-The member who requested a retouch can reply directly to the result with `export to zip` within 24 hours. The bot packages the original Sunburst PNG as `retouched-photo.zip` with one `retouched-photo.png` entry. The bot saves the original before uploading it to Discord in `.knownsphere_retouch_exports/` under the working directory. Docker keeps that directory on the existing `/data` volume, so exports can survive a restart. The bot removes expired files at startup and every minute.
+The bot accepts a retouched PNG up to 24 MiB. It saves the original before preparing the Discord attachment. If the original exceeds the interaction's attachment limit, the bot makes a smaller PNG preview locally and labels it as a preview. The edit runs only once. If the preview or upload fails after the original was saved, the requester can still export it.
+
+Within 24 hours, the member who requested the retouch can press **Export ZIP** on the result for a private download. A direct reply to the result with `export zip` or `export to zip` posts the ZIP in the same channel. A leading bot mention is optional. Both methods check the guild, channel, result message and requester. They work after a restart and use the saved PNG without calling the model.
+
+The ZIP contains one `retouched-photo.png` entry with the original Sunburst output. When the ZIP exceeds the button interaction's file limit or Discord rejects a large ZIP for size, the bot sends numbered parts of up to 8 MiB in one reply. Download every part into one folder and open `retouched-photo.zip.001` with 7-Zip. An old “The generated image was too large to attach to Discord” reply has no saved original. Ask for a new retouch in that case.
+
+In the logs, a successful `chat_tool` event with `stage=confirmation_required` means the image request is waiting for the member. After confirmation, `retouch_result` reports the outcome and whether the original was saved. The separate `retouch_zip` event reports a download attempt. A successful upload logs `delivered` or `delivered_in_parts`. These events omit member identifiers, filenames, and image content.
+
+#### Retouch audit
+
+After the requester presses **Retouch**, the bot saves each valid input as it downloads it, before analysis and editing. This includes the source photo and any style reference, in their original formats with embedded metadata intact. An edit failure can leave the inputs available for review. An unconfirmed request or a plain **Generate** request creates no retouch audit files.
+
+Operators with host access can find the files in `.knownsphere_retouch_exports/` under the bot's working directory. In Docker this is `/data/.knownsphere_retouch_exports/` on the persistent volume. Match the ID of the bot's confirmation message, which becomes the result message, to the third number in `<guild_id>-<channel_id>-<result_message_id>-<requester_id>`.
+
+| Filename suffix | Contents |
+| --- | --- |
+| `.source.jpg`, `.source.png`, `.source.webp` | Source photo |
+| `.reference.jpg`, `.reference.png`, `.reference.webp` | Optional style reference |
+| `.png` | Full retouched image, the only file included in the member's ZIP |
+| `.audit.json` | Guild, channel, requester, request and result message IDs, Unix time in seconds, and outcome |
+
+An outcome of `delivered` includes a preview. Other outcomes are `upload_unconfirmed`, `preview_failed`, `result_too_large`, and `processing_failed`. The audit record omits prompts, source filenames, download URLs and response bodies. Storage errors go to stderr and do not prevent an otherwise usable edit.
+
+Keep the directory private to the bot and its operators. On Unix the bot creates it with mode `0700` and files with mode `0600`. Each file expires 24 hours after it was saved. Exporting does not extend that window. Cleanup runs at startup and every minute while the bot runs. This cleanup applies only to local files. Discord messages and attachments follow Discord's own retention.
 
 ## Packaging
 
@@ -346,4 +369,4 @@ The member who requested a retouch can reply directly to the result with `export
 
 `.github/workflows/build.yml` on `main` runs fmt, clippy (`-D warnings`), and `cargo test --locked`. Pushes also build Windows and macOS release artifacts and push `ghcr.io/<repo>:main` and `:sha-<commit>`.
 
-Git ignores `.env`, `endpoints.json`, the bot's JSON state files, `.knownsphere_rag/`, `*.json.tmp`, and `target/`.
+Git ignores `.env`, `endpoints.json`, the bot's JSON state files, `.knownsphere_rag/`, `.knownsphere_retouch_exports/`, `*.json.tmp`, and `target/`.

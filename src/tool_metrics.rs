@@ -74,12 +74,15 @@ impl ToolMetrics {
             *totals
         };
         let calls = totals.successes + totals.partial + totals.failures;
-        let event = json!({
+        let mut event = json!({
             "event":"chat_tool", "tool":name, "outcome":outcome,
             "elapsed_us":elapsed.as_micros(), "mean_us":totals.time.as_micros()/u128::from(calls),
             "calls":calls, "successes":totals.successes,"partial":totals.partial,"failures":totals.failures,
             "success_rate":totals.successes as f64 / calls as f64,
         });
+        if matches!(outcome, Outcome::Success) && crate::image_generation::is_image_tool(name) {
+            event["stage"] = json!("confirmation_required");
+        }
         eprintln!("{event}");
     }
 

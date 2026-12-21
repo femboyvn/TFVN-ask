@@ -72,4 +72,8 @@ When image generation is enabled, ask the bot to retouch one attached PNG, JPEG,
 
 To match a reference style, attach the original first and the style reference second, or reply directly to the original and attach the style reference. Describe the changes you want, then check both filenames and press **Retouch**.
 
-If you requested the retouch, reply directly to its finished result with `export to zip` within 24 hours to download the original PNG in a ZIP archive.
+Once you confirm, KnownSphere saves the source photo, any style reference, and any finished retouch on the bot host for 24 hours for operator review. The downloaded photos can still be reviewed if the edit or upload fails. The ZIP contains only the finished retouch. See [Retouch audit](../CODEBASE.md#retouch-audit) for storage and cleanup details.
+
+If the retouched PNG is too large to attach, KnownSphere posts a smaller preview. If you requested the retouch, press **Export ZIP** on the result within 24 hours for a private download of the original PNG. You can also reply directly to the result with `export zip` or `export to zip` to post the ZIP in the thread. Both options work when the bot saved the original but couldn't attach the preview.
+
+If the ZIP arrives in numbered parts, download them all into one folder and open `retouched-photo.zip.001` with 7-Zip. If the bot says the original wasn't saved, request a new retouch.

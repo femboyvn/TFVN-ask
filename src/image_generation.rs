@@ -1,3 +1,4 @@
+use crate::retouch_zip::{AuditOutcome, Cache, InputRole, OriginalKey, PHOTO_UPLOAD_FAILED};
 use crate::{component_user_id, ephemeral_notice, finish_send, replace_notice, respond, BotResult};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
@@ -8,6 +9,7 @@ use serenity::builder::{
     CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton, CreateEmbed,
     CreateMessage, EditInteractionResponse,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -18,12 +20,14 @@ const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(300);
 const MODEL: &str = "gpt-image-2.6-sunburst";
 const VISION_MODEL: &str = "gpt-6.2-sol";
 const OPENAI_URL: &str = "https://api.openai.com/v1";
-const MAX_PHOTO_BYTES: u64 = 5 * 1024 * 1024;
-pub(crate) const MAX_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
+pub(crate) const MAX_PHOTO_BYTES: u64 = 5 * 1024 * 1024;
+// An edit can be larger than its Discord preview. Bound the original separately,
+// including room for base64 expansion and the rest of the JSON response.
+pub(crate) const MAX_ORIGINAL_BYTES: usize = 24 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 4 * MAX_ORIGINAL_BYTES.div_ceil(3) + 1024 * 1024;
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(150);
 const INVALID_IMAGE: &str = "OpenAI returned an unusable image. Ask again to try a new request.";
-const IMAGE_TOO_LARGE: &str = "The generated image was too large to attach to Discord.";
+pub(crate) const IMAGE_TOO_LARGE: &str = "The generated image was too large to attach to Discord.";
 const RETOUCH_PROMPT: &str = r#"Inspect the supplied photo and write one concise edit prompt for
 Sunburst, following the member's requested retouch. Use visible details about lighting, color,
 and composition. For a general retouch, improve exposure, color balance, and clarity subtly.
@@ -246,9 +250,9 @@ impl ImageGeneration {
             ImageRequest::Generate(prompt) => ("Generate", "Image prompt", prompt,
                 "Press **Generate** to send this prompt to OpenAI. This request expires in five minutes."),
             ImageRequest::Retouch { directions, reference: Some(_), .. } => ("Retouch", "Retouch directions", directions,
-                "Press **Retouch** to have OpenAI analyze both images and edit the source photo. This request expires in five minutes."),
+                "Press **Retouch** to have OpenAI analyze both images and edit the source photo. For auditing, KnownSphere keeps the source, style reference, and any result on the bot host for 24 hours. This request expires in five minutes."),
             ImageRequest::Retouch { directions, .. } => ("Retouch", "Retouch directions", directions,
-                "Press **Retouch** to have OpenAI analyze and edit this photo. This request expires in five minutes."),
+                "Press **Retouch** to have OpenAI analyze and edit this photo. For auditing, KnownSphere keeps the source and any result on the bot host for 24 hours. This request expires in five minutes."),
         };
         let button = CreateButton::new(format!("{BUTTON_PREFIX}{id:032x}"))
             .label(action)
@@ -290,7 +294,7 @@ impl ImageGeneration {
         ctx: &Context,
         interaction: &ComponentInteraction,
         bot_id: u64,
-        retouch_cache: &crate::retouch_zip::Cache,
+        retouch_cache: &Cache,
     ) -> BotResult<()> {
         let (id, scope) = match confirmation_scope(interaction, bot_id) {
             Some(request) => request,
@@ -311,7 +315,7 @@ impl ImageGeneration {
             )
             .await;
         };
-        let limit = MAX_UPLOAD_BYTES.min(interaction.attachment_size_limit as usize);
+        let limit = MAX_ORIGINAL_BYTES.min(interaction.attachment_size_limit as usize);
         if limit == 0
             || interaction
                 .app_permissions
@@ -328,49 +332,62 @@ impl ImageGeneration {
             Ok(request) => request,
             Err(reason) => return respond(ctx, interaction, ephemeral_notice(reason)).await,
         };
-        let status = match &request {
-            ImageRequest::Generate(_) => "Generating image…",
-            ImageRequest::Retouch { .. } => "Retouching photo…",
+        let (status, retouch) = match &request {
+            ImageRequest::Generate(_) => ("Generating image…", false),
+            ImageRequest::Retouch { .. } => ("Retouching photo…", true),
         };
-        let retouch_key = matches!(&request, ImageRequest::Retouch { .. }).then_some(
-            crate::retouch_zip::OriginalKey {
-                guild: scope.guild,
-                channel: scope.channel,
-                message: interaction.message.id.get(),
-                requester: scope.user,
-            },
-        );
+        let key = OriginalKey {
+            guild: scope.guild,
+            channel: scope.channel,
+            message: interaction.message.id.get(),
+            requester: scope.user,
+        };
         respond(ctx, interaction, replace_notice(status)).await?;
-        match openai.run(request, limit).await {
-            Ok(png) => {
-                let (caption, attachment, cached) = match retouch_key {
-                    Some(key) => retouch_cache.prepare_photo(key, png).await,
-                    None => (
-                        "Here's your image.",
-                        CreateAttachment::bytes(png, "generated-image.png"),
-                        false,
-                    ),
-                };
-                let response = image_status(format!("{caption}\n\n`openai/{MODEL}`"))
+        let delivery = match openai.run(request, limit, retouch_cache, key).await {
+            Ok(png) if retouch => retouch_cache
+                .prepare_photo(key, png, limit)
+                .await
+                .map_err(|reason| (AuditOutcome::PreviewFailed, reason)),
+            Ok(png) => Ok((
+                "Here's your image.".to_owned(),
+                CreateAttachment::bytes(png, "generated-image.png"),
+                false,
+            )),
+            Err(IMAGE_TOO_LARGE) => Err((AuditOutcome::ResultTooLarge, IMAGE_TOO_LARGE)),
+            Err(reason) => Err((AuditOutcome::ProcessingFailed, reason)),
+        };
+        let (outcome, notice) = match delivery {
+            Ok((caption, attachment, cached)) => {
+                let response = image_status(format!("{caption}\n\n`openai/{MODEL}`"), cached)
                     .new_attachment(attachment);
                 if finish_send(interaction.edit_response(&ctx.http, response))
                     .await
                     .is_ok()
                 {
-                    return Ok(());
-                }
-                eprintln!("Could not upload the generated image to Discord.");
-                let notice = if cached {
-                    crate::retouch_zip::PHOTO_UPLOAD_FAILED
+                    (AuditOutcome::Delivered, None)
                 } else {
-                    "I couldn't confirm the image upload."
-                };
-                finish_send(interaction.edit_response(&ctx.http, image_status(notice))).await?;
+                    eprintln!("Could not upload the generated image to Discord.");
+                    let notice = if cached {
+                        PHOTO_UPLOAD_FAILED
+                    } else {
+                        "I couldn't confirm the image upload."
+                    };
+                    (AuditOutcome::UploadUnconfirmed, Some(notice))
+                }
             }
-            Err(reason) => {
+            Err((outcome, reason)) => {
                 eprintln!("Image generation failed: {reason}");
-                finish_send(interaction.edit_response(&ctx.http, image_status(reason))).await?;
+                (outcome, Some(reason))
             }
+        };
+        if retouch {
+            retouch_cache
+                .record_outcome(key, scope.message, outcome)
+                .await;
+        }
+        if let Some(notice) = notice {
+            let response = image_status(notice, notice == PHOTO_UPLOAD_FAILED);
+            finish_send(interaction.edit_response(&ctx.http, response)).await?;
         }
         Ok(())
     }
@@ -406,12 +423,17 @@ fn confirmation_scope(interaction: &ComponentInteraction, bot_id: u64) -> Option
     ))
 }
 
-fn image_status(content: impl Into<String>) -> EditInteractionResponse {
-    EditInteractionResponse::new()
+fn image_status(content: impl Into<String>, cached: bool) -> EditInteractionResponse {
+    let response = EditInteractionResponse::new()
         .content(content.into())
         .embeds(vec![])
         .components(vec![])
-        .allowed_mentions(CreateAllowedMentions::new())
+        .allowed_mentions(CreateAllowedMentions::new());
+    if cached {
+        response.button(CreateButton::new(crate::retouch_zip::EXPORT_BUTTON).label("Export ZIP"))
+    } else {
+        response
+    }
 }
 
 pub fn parse_prompt(raw_arguments: &str) -> Result<String, &'static str> {
@@ -456,7 +478,13 @@ impl OpenAiImages {
         })
     }
 
-    async fn run(&self, request: ImageRequest, limit: usize) -> Result<Vec<u8>, &'static str> {
+    async fn run(
+        &self,
+        request: ImageRequest,
+        limit: usize,
+        cache: &Cache,
+        key: OriginalKey,
+    ) -> Result<Vec<u8>, &'static str> {
         match request {
             ImageRequest::Generate(prompt) => {
                 self.post(&format!("{OPENAI_URL}/images/generations"), &prompt, limit)
@@ -468,29 +496,17 @@ impl OpenAiImages {
                 reference,
             } => {
                 let data_url = self
-                    .download_photo(
-                        &photo,
-                        "I couldn't download the source photo. Try attaching it again.",
-                    )
+                    .download_photo(&photo, cache, key, InputRole::Source)
                     .await?;
                 let reference_url = match reference {
                     Some(photo) => Some(
-                        self.download_photo(
-                            &photo,
-                            "I couldn't download the style reference. Try attaching it again.",
-                        )
-                        .await?,
+                        self.download_photo(&photo, cache, key, InputRole::Reference)
+                            .await?,
                     ),
                     None => None,
                 };
-                self.retouch(
-                    OPENAI_URL,
-                    &directions,
-                    &data_url,
-                    reference_url.as_deref(),
-                    limit,
-                )
-                .await
+                self.retouch(OPENAI_URL, &directions, &data_url, reference_url.as_deref())
+                    .await
             }
         }
     }
@@ -498,7 +514,9 @@ impl OpenAiImages {
     async fn download_photo(
         &self,
         photo: &Photo,
-        download_error: &'static str,
+        cache: &Cache,
+        key: OriginalKey,
+        role: InputRole,
     ) -> Result<String, &'static str> {
         let bytes = crate::download_attachment(
             &self.client,
@@ -509,8 +527,13 @@ impl OpenAiImages {
         )
         .await
         .into_bytes()
-        .ok_or(download_error)?;
-        photo_data_url(&bytes)
+        .ok_or(match role {
+            InputRole::Source => "I couldn't download the source photo. Try attaching it again.",
+            InputRole::Reference => {
+                "I couldn't download the style reference. Try attaching it again."
+            }
+        })?;
+        cache.prepare_input(key, role, bytes).await
     }
 
     async fn retouch(
@@ -519,7 +542,6 @@ impl OpenAiImages {
         directions: &str,
         data_url: &str,
         reference_url: Option<&str>,
-        limit: usize,
     ) -> Result<Vec<u8>, &'static str> {
         let prompt = self
             .analyze_photo(base_url, directions, data_url, reference_url)
@@ -540,7 +562,7 @@ impl OpenAiImages {
                 "n": 1, "size": "auto", "quality": "max",
                 "output_format": "png", "moderation": "auto"
             }),
-            limit,
+            MAX_ORIGINAL_BYTES,
         )
         .await
     }
@@ -609,7 +631,7 @@ impl OpenAiImages {
         &self,
         endpoint: &str,
         prompt: &str,
-        upload_limit: usize,
+        max_png_bytes: usize,
     ) -> Result<Vec<u8>, &'static str> {
         self.post_image(
             endpoint,
@@ -617,7 +639,7 @@ impl OpenAiImages {
                 "model": MODEL, "prompt": prompt, "n": 1, "size": "1024x1024",
                 "quality": "medium", "output_format": "png", "moderation": "auto"
             }),
-            upload_limit,
+            max_png_bytes,
         )
         .await
     }
@@ -626,7 +648,7 @@ impl OpenAiImages {
         &self,
         endpoint: &str,
         body: &Value,
-        upload_limit: usize,
+        max_png_bytes: usize,
     ) -> Result<Vec<u8>, &'static str> {
         let response = self
             .client
@@ -641,7 +663,9 @@ impl OpenAiImages {
             return Err(image_http_error(response).await);
         }
         let body = read_body(response, MAX_RESPONSE_BYTES).await?;
-        decode_image(&body, upload_limit)
+        tokio::task::spawn_blocking(move || decode_image(&body, max_png_bytes))
+            .await
+            .map_err(|_| INVALID_IMAGE)?
     }
 }
 
@@ -680,19 +704,6 @@ async fn image_http_error(response: Response) -> &'static str {
     }
 }
 
-fn photo_data_url(bytes: &[u8]) -> Result<String, &'static str> {
-    let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "image/jpeg"
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "image/webp"
-    } else {
-        return Err("I couldn't read this as a PNG, JPEG, or WebP photo.");
-    };
-    Ok(crate::forum::data_url(media_type, bytes))
-}
-
 fn vision_prompt(payload: &Value) -> Result<String, &'static str> {
     let choice = payload.pointer("/choices/0").ok_or(VISION_FAILED)?;
     if choice["finish_reason"] != "stop" || !choice["message"]["refusal"].is_null() {
@@ -711,13 +722,11 @@ fn request_error(error: reqwest::Error) -> &'static str {
 }
 
 async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, &'static str> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
+    let length = response.content_length().unwrap_or_default();
+    if length > limit as u64 {
         return Err(IMAGE_TOO_LARGE);
     }
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(length as usize);
     while let Some(chunk) = response.chunk().await.map_err(request_error)? {
         if chunk.len() > limit - body.len() {
             return Err(IMAGE_TOO_LARGE);
@@ -728,11 +737,19 @@ async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, &'st
 }
 
 fn decode_image(body: &[u8], limit: usize) -> Result<Vec<u8>, &'static str> {
-    let response: Value = serde_json::from_slice(body).map_err(|_| INVALID_IMAGE)?;
-    let encoded = response
-        .pointer("/data/0/b64_json")
-        .and_then(Value::as_str)
-        .ok_or(INVALID_IMAGE)?;
+    // Borrow the large base64 field unless the JSON string needs unescaping.
+    #[derive(serde::Deserialize)]
+    struct ImageResponse<'a> {
+        #[serde(borrow)]
+        data: Vec<ImageData<'a>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ImageData<'a> {
+        #[serde(borrow)]
+        b64_json: Cow<'a, str>,
+    }
+    let response: ImageResponse<'_> = serde_json::from_slice(body).map_err(|_| INVALID_IMAGE)?;
+    let encoded = &response.data.first().ok_or(INVALID_IMAGE)?.b64_json;
     if encoded.len() > 4 * limit.div_ceil(3) {
         return Err(IMAGE_TOO_LARGE);
     }
@@ -772,6 +789,20 @@ mod tests {
         RetouchAttachments {
             current,
             replied: &[],
+        }
+    }
+
+    #[test]
+    fn only_saved_retouches_offer_the_zip_button_even_if_the_preview_failed() {
+        for text in ["Here's your retouched photo.", PHOTO_UPLOAD_FAILED] {
+            let view = json!(image_status(text, true));
+            let button = &view["components"][0]["components"][0];
+            assert_eq!(button["label"], "Export ZIP");
+            assert_eq!(button["custom_id"], crate::retouch_zip::EXPORT_BUTTON);
+        }
+        for text in ["Here's your image.", IMAGE_TOO_LARGE] {
+            let view = json!(image_status(text, false));
+            assert_eq!(view["components"], json!([]));
         }
     }
 
@@ -858,15 +889,6 @@ mod tests {
         assert!(prepare_request("retouch_image", prompt, current_photos(&[oversized])).is_err());
         let external = photo_attachment(1, "https://example.com/photo.jpg", 100);
         assert!(prepare_request("retouch_image", prompt, current_photos(&[external])).is_err());
-    }
-
-    #[test]
-    fn photo_data_uses_its_actual_format() {
-        assert_eq!(
-            photo_data_url(b"\xff\xd8\xff").unwrap(),
-            "data:image/jpeg;base64,/9j/"
-        );
-        assert!(photo_data_url(b"ordinary text").is_err());
     }
 
     #[test]
@@ -1028,11 +1050,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_large_retouch_survives_the_base64_response_intact() {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::{ExtendedColorType, ImageEncoder};
+
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut png,
+            CompressionType::Uncompressed,
+            FilterType::NoFilter,
+        )
+        .write_image(
+            &vec![42; 2048 * 1536 * 3],
+            2048,
+            1536,
+            ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+        let data_url = crate::forum::data_url("image/png", &png);
+        let encoded = data_url.split_once(',').unwrap().1;
+        let response = format!(r#"{{"data":[{{"b64_json":"{encoded}"}}]}}"#);
+        assert!(response.len() > 12 * 1024 * 1024);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let vision = r#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"prompt\":\"Lift shadows\"}"}}]}"#;
+            serve_request(&listener, 200, vision, Duration::ZERO).await;
+            serve_request(&listener, 200, &response, Duration::ZERO).await;
+        });
+        let images = OpenAiImages::new("test-image-key").unwrap();
+        let result = images
+            .retouch(
+                &base,
+                "Retouch gently",
+                "data:image/png;base64,iVBORw0KGgo=",
+                None,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(result == png);
+    }
+
+    #[tokio::test]
     async fn retouch_sends_the_analyzed_prompt_and_original_photo_to_sunburst() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let png = decode_image(IMAGE_RESPONSE.as_bytes(), 1024).unwrap();
-        let data_url = photo_data_url(&png).unwrap();
+        let data_url = crate::forum::data_url("image/png", &png);
         let prompt = "Lift the shadows while preserving the highlights.";
         let vision_result = json!({"choices":[{"finish_reason":"stop","message":{
             "content":json!({"prompt":prompt}).to_string()
@@ -1046,7 +1111,7 @@ mod tests {
         let images = OpenAiImages::new("test-image-key").unwrap();
         assert_eq!(
             images
-                .retouch(&base, "Retouch gently", &data_url, None, 1024)
+                .retouch(&base, "Retouch gently", &data_url, None)
                 .await
                 .unwrap(),
             png
@@ -1080,7 +1145,7 @@ mod tests {
     async fn failed_photo_analysis_reports_the_cause_and_stops_before_sunburst() {
         let images = OpenAiImages::new("test-image-key").unwrap();
         let png = decode_image(IMAGE_RESPONSE.as_bytes(), 1024).unwrap();
-        let source = photo_data_url(&png).unwrap();
+        let source = crate::forum::data_url("image/png", &png);
         for (status, body, expected) in [
             (
                 200,
@@ -1121,7 +1186,7 @@ mod tests {
             });
             assert_eq!(
                 images
-                    .retouch(&base, "Retouch gently", &source, None, 1024)
+                    .retouch(&base, "Retouch gently", &source, None)
                     .await
                     .unwrap_err(),
                 expected,
@@ -1150,7 +1215,7 @@ mod tests {
         });
         let images = OpenAiImages::new("test-image-key").unwrap();
         let result = images
-            .retouch(&base, requested, source, Some(reference), 1024)
+            .retouch(&base, requested, source, Some(reference))
             .await
             .unwrap();
         assert_eq!(

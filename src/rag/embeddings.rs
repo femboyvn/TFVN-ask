@@ -310,8 +310,8 @@ fn restore(path: &Path, endpoint: &Endpoint, name: &str, doc: &Document) -> Opti
     let mut vectors = Vec::with_capacity(rows);
     for row in data.chunks_exact(stride) {
         let mut vector = Vec::with_capacity(stride / 4);
-        for piece in row.chunks_exact(4) {
-            vector.push(f32::from_le_bytes(piece.try_into().ok()?));
+        for &piece in row.as_chunks::<4>().0 {
+            vector.push(f32::from_le_bytes(piece));
         }
         let norm = vector.iter().map(|v| v * v).sum::<f32>();
         if !(0.999..=1.001).contains(&norm) {

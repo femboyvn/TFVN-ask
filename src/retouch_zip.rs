@@ -1,6 +1,11 @@
-use crate::image_generation::MAX_UPLOAD_BYTES;
-use serenity::all::Message;
-use serenity::builder::{CreateAllowedMentions, CreateAttachment, CreateMessage};
+use crate::image_generation::{IMAGE_TOO_LARGE, MAX_ORIGINAL_BYTES, MAX_PHOTO_BYTES};
+use image::{imageops::FilterType, ImageFormat, ImageReader, Limits};
+use serenity::all::{
+    ComponentInteraction, ComponentInteractionDataKind, Http, Message, Permissions,
+};
+use serenity::builder::{
+    CreateAllowedMentions, CreateAttachment, CreateMessage, EditInteractionResponse,
+};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,11 +16,17 @@ const CACHE_DIR: &str = ".knownsphere_retouch_exports";
 const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 // An archive has one stored entry and needs space for its headers.
-const MAX_ZIP_BYTES: usize = MAX_UPLOAD_BYTES + 1024;
+const MAX_ZIP_BYTES: usize = MAX_ORIGINAL_BYTES + 1024;
+// A ZIP reply is a regular message, without the earlier interaction's file limit.
+// Even with multipart headers the complete archive fits one 25 MiB request.
+const ZIP_PART_BYTES: usize = crate::export::MAX_FILE_BYTES;
 const PNG_NAME: &str = "retouched-photo.png";
 const ZIP_NAME: &str = "retouched-photo.zip";
-pub const PHOTO_UPLOAD_FAILED: &str =
+pub const EXPORT_BUTTON: &str = "retouch-export-zip";
+const LEGACY_UPLOAD_FAILED: &str =
     "I couldn't attach the retouched photo. Reply directly with `export to zip` within 24 hours to download the original.";
+pub const PHOTO_UPLOAD_FAILED: &str =
+    "I saved the original but couldn't attach the photo. Press **Export ZIP** for a private download or reply directly with `export to zip` to share it here within 24 hours.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OriginalKey {
@@ -25,22 +36,46 @@ pub struct OriginalKey {
     pub requester: u64,
 }
 
+#[derive(Clone, Copy)]
+pub enum InputRole {
+    Source,
+    Reference,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    Delivered,
+    UploadUnconfirmed,
+    PreviewFailed,
+    ResultTooLarge,
+    ProcessingFailed,
+}
+
 pub fn is_export_request(text: &str) -> bool {
     let mut words = text.split_whitespace();
-    ["export", "to", "zip"].into_iter().all(|expected| {
-        words
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case(expected))
-    }) && words.next().is_none()
+    if !words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("export"))
+    {
+        return false;
+    }
+    let format = match words.next() {
+        Some(word) if word.eq_ignore_ascii_case("to") => words.next(),
+        other => other,
+    };
+    format.is_some_and(|word| word.eq_ignore_ascii_case("zip")) && words.next().is_none()
 }
 
 pub fn export_key(message: &Message, result: &Message, bot_id: u64) -> Option<OriginalKey> {
     let guild = message.guild_id?;
-    let retouched = result.content == PHOTO_UPLOAD_FAILED
-        || result
-            .attachments
-            .iter()
-            .any(|file| file.filename == PNG_NAME);
+    let retouched = matches!(
+        result.content.as_str(),
+        PHOTO_UPLOAD_FAILED | LEGACY_UPLOAD_FAILED | IMAGE_TOO_LARGE
+    ) || result
+        .attachments
+        .iter()
+        .any(|file| file.filename == PNG_NAME);
     if message.author.bot
         || bot_id == 0
         || result.author.id.get() != bot_id
@@ -59,17 +94,114 @@ pub fn export_key(message: &Message, result: &Message, bot_id: u64) -> Option<Or
     })
 }
 
-pub async fn upload(
-    http: &serenity::http::Http,
-    message: &Message,
-    archive: Vec<u8>,
-) -> crate::BotResult<Message> {
-    let body = CreateMessage::new()
-        .content("Here's the original retouched photo in a ZIP.")
-        .allowed_mentions(CreateAllowedMentions::new().replied_user(false))
-        .reference_message(message)
-        .add_file(CreateAttachment::bytes(archive, ZIP_NAME));
-    crate::finish_send(message.channel_id.send_message(http, body)).await
+fn button_key(button: &ComponentInteraction, bot_id: u64) -> Option<OriginalKey> {
+    let guild = button.guild_id?;
+    let result = &button.message;
+    if bot_id == 0
+        || button.data.custom_id != EXPORT_BUTTON
+        || !matches!(button.data.kind, ComponentInteractionDataKind::Button)
+        || result.author.id.get() != bot_id
+        || result.channel_id != button.channel_id
+        || result.guild_id.is_some_and(|id| id != guild)
+    {
+        return None;
+    }
+    // No member or file IDs come from the button's custom ID.
+    Some(OriginalKey {
+        guild: guild.get(),
+        channel: button.channel_id.get(),
+        message: result.id.get(),
+        requester: crate::component_user_id(button),
+    })
+}
+
+pub fn log_export(outcome: &'static str) {
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"retouch_zip", "outcome":outcome})
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Destination<'a> {
+    Reply(&'a Message),
+    Private(&'a ComponentInteraction),
+}
+
+fn is_size_rejection(error: &serenity::Error) -> bool {
+    matches!(error,
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response))
+            if response.status_code == reqwest::StatusCode::PAYLOAD_TOO_LARGE || response.error.code == 40005
+    )
+}
+
+impl Destination<'_> {
+    async fn send(
+        self,
+        http: &Http,
+        text: &str,
+        files: Vec<CreateAttachment>,
+    ) -> crate::BotResult<Message> {
+        let mentions = CreateAllowedMentions::new().replied_user(false);
+        match self {
+            Self::Reply(message) => {
+                let reply = CreateMessage::new()
+                    .content(text)
+                    .reference_message(message)
+                    .allowed_mentions(mentions)
+                    .add_files(files);
+                crate::finish_send(message.channel_id.send_message(http, reply)).await
+            }
+            Self::Private(button) => {
+                let mut reply = EditInteractionResponse::new()
+                    .content(text)
+                    .allowed_mentions(mentions);
+                for file in files {
+                    reply = reply.new_attachment(file);
+                }
+                crate::finish_send(button.edit_response(http, reply)).await
+            }
+        }
+    }
+
+    async fn upload(self, http: &Http, archive: Vec<u8>) -> crate::BotResult<Message> {
+        let limit = match self {
+            Self::Private(button) => button.attachment_size_limit as usize,
+            Self::Reply(_) => MAX_ZIP_BYTES,
+        };
+        let part_size = ZIP_PART_BYTES.min(limit);
+        if part_size == 0 || archive.len() > part_size * crate::export::MAX_REPLY_ATTACHMENTS {
+            return Err(Box::new(serenity::Error::Other(
+                "ZIP exceeds the reply's file limits",
+            )));
+        }
+        let archive = if archive.len() <= limit {
+            let backup = (archive.len() > part_size).then(|| archive.clone());
+            let file = CreateAttachment::bytes(archive, ZIP_NAME);
+            let result = self
+                .send(
+                    http,
+                    "Here's the original retouched photo in a ZIP.",
+                    vec![file],
+                )
+                .await;
+            // A timeout may have delivered the file already. Only retry a definite size rejection.
+            match (backup, result) {
+                (Some(bytes), Err(error)) if is_size_rejection(&error) => bytes,
+                (_, result) => return result,
+            }
+        } else {
+            archive
+        };
+        let parts = archive
+            .chunks(part_size)
+            .enumerate()
+            .map(|(index, bytes)| {
+                CreateAttachment::bytes(bytes, format!("{ZIP_NAME}.{:03}", index + 1))
+            })
+            .collect();
+        self.send(http, "The ZIP was too large for one file. Download every part into the same folder and open `retouched-photo.zip.001` with 7-Zip.", parts).await
+    }
 }
 
 #[derive(Clone)]
@@ -88,26 +220,184 @@ impl Cache {
         Self { root }
     }
 
+    pub async fn export_button(
+        &self,
+        http: &Http,
+        button: &ComponentInteraction,
+        bot_id: u64,
+    ) -> crate::BotResult<()> {
+        let Some(key) = button_key(button, bot_id) else {
+            button
+                .create_response(
+                    http,
+                    crate::ephemeral_notice("I couldn't verify this retouch."),
+                )
+                .await?;
+            return Ok(());
+        };
+        if button.attachment_size_limit == 0
+            || button
+                .app_permissions
+                .is_some_and(|p| !p.contains(Permissions::ATTACH_FILES))
+        {
+            button
+                .create_response(
+                    http,
+                    crate::ephemeral_notice("I need permission to attach files here."),
+                )
+                .await?;
+            return Ok(());
+        }
+        button.defer_ephemeral(http).await?;
+        self.export(http, Destination::Private(button), key).await
+    }
+
+    pub async fn export_reply(
+        &self,
+        http: &Http,
+        message: &Message,
+        key: OriginalKey,
+    ) -> crate::BotResult<()> {
+        self.export(http, Destination::Reply(message), key).await
+    }
+
+    async fn export(
+        &self,
+        http: &Http,
+        target: Destination<'_>,
+        key: OriginalKey,
+    ) -> crate::BotResult<()> {
+        let notice = match self.load_zip(key).await {
+            Ok(Some(archive)) => match target.upload(http, archive).await {
+                Ok(sent) => {
+                    log_export(if sent.attachments.len() > 1 {
+                        "delivered_in_parts"
+                    } else {
+                        "delivered"
+                    });
+                    return Ok(());
+                }
+                Err(_) => {
+                    log_export("upload_failed");
+                    "I couldn't attach the ZIP here."
+                }
+            },
+            Ok(None) => {
+                log_export("unavailable");
+                "The original is available to the member who requested the retouch for 24 hours."
+            }
+            Err(error) => {
+                log_export("read_failed");
+                eprintln!("Could not build the retouch ZIP: {error}");
+                "I couldn't read the original retouched photo."
+            }
+        };
+        target.send(http, notice, Vec::new()).await?;
+        Ok(())
+    }
+
+    pub async fn prepare_input(
+        &self,
+        key: OriginalKey,
+        role: InputRole,
+        bytes: Vec<u8>,
+    ) -> Result<String, &'static str> {
+        if bytes.is_empty() || bytes.len() as u64 > MAX_PHOTO_BYTES {
+            return Err("Each photo must be nonempty and at most 5 MiB.");
+        }
+        let (mime, extension) = match image::guess_format(&bytes) {
+            Ok(ImageFormat::Png) => ("image/png", "png"),
+            Ok(ImageFormat::Jpeg) => ("image/jpeg", "jpg"),
+            Ok(ImageFormat::WebP) => ("image/webp", "webp"),
+            _ => return Err("I couldn't read this as a PNG, JPEG, or WebP photo."),
+        };
+        let role = match role {
+            InputRole::Source => "source",
+            InputRole::Reference => "reference",
+        };
+        let path = self
+            .path_for(key)
+            .with_extension(format!("{role}.{extension}"));
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = cache.write_private(&path, &bytes) {
+                eprintln!("Could not save the retouch {role} for audit: {error}");
+            }
+            crate::forum::data_url(mime, &bytes)
+        })
+        .await
+        .map_err(|_| "I couldn't prepare the photo for retouching.")
+    }
+
+    pub async fn record_outcome(&self, key: OriginalKey, request: u64, outcome: AuditOutcome) {
+        let cache = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let original = cache.path_for(key);
+            let event = serde_json::json!({
+                "event":"retouch_result", "outcome":outcome, "original_saved":original.is_file()
+            });
+            eprintln!("{event}");
+            let path = original.with_extension("audit.json");
+            let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({
+                "guild_id": key.guild.to_string(),
+                "channel_id": key.channel.to_string(),
+                "requester_id": key.requester.to_string(),
+                "request_message_id": request.to_string(),
+                "result_message_id": key.message.to_string(),
+                "recorded_at_unix": time::OffsetDateTime::now_utc().unix_timestamp(),
+                "outcome": outcome,
+            }))?;
+            bytes.push(b'\n');
+            cache.write_private(&path, &bytes)
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result);
+        if let Err(error) = saved {
+            eprintln!("Could not save the retouch audit record: {error}");
+        }
+    }
+
     pub async fn prepare_photo(
         &self,
         key: OriginalKey,
         png: Vec<u8>,
-    ) -> (&'static str, CreateAttachment, bool) {
+        upload_limit: usize,
+    ) -> Result<(String, CreateAttachment, bool), &'static str> {
         let cache = self.clone();
-        let original = png.clone();
-        let saved = tokio::task::spawn_blocking(move || cache.save_original(key, &original))
-            .await
-            .map_err(io::Error::other)
-            .and_then(|result| result);
-        let cached = saved.is_ok();
-        let caption = match saved {
-            Ok(()) => "Here's your retouched photo. Reply directly with `export to zip` within 24 hours to download the original.",
-            Err(error) => {
-                eprintln!("Could not cache the retouched photo: {error}");
-                "Here's your retouched photo. ZIP export is unavailable for this result."
-            }
-        };
-        (caption, CreateAttachment::bytes(png, PNG_NAME), cached)
+        tokio::task::spawn_blocking(move || {
+            let saved = cache.save_original(key, &png);
+            let cached = saved.is_ok();
+            let export = match saved {
+                Ok(()) => {
+                    "Press **Export ZIP** for a private download of the original, or reply directly with `export to zip` to share it here. Available for 24 hours."
+                }
+                Err(error) => {
+                    eprintln!("Could not cache the retouched photo: {error}");
+                    "ZIP export is unavailable for this result."
+                }
+            };
+            let (photo, caption) = if png.len() <= upload_limit {
+                (png, "Here's your retouched photo.")
+            } else {
+                let preview = preview_png(&png, upload_limit).map_err(|reason| {
+                    eprintln!("Could not prepare a retouch preview: {reason}");
+                    if cached {
+                        PHOTO_UPLOAD_FAILED
+                    } else {
+                        reason
+                    }
+                })?;
+                (preview, "Here's a smaller preview of your retouched photo.")
+            };
+            Ok((
+                format!("{caption} {export}"),
+                CreateAttachment::bytes(photo, PNG_NAME),
+                cached,
+            ))
+        })
+        .await
+        .map_err(|_| "I couldn't prepare the retouched photo.")?
     }
 
     pub async fn load_zip(&self, key: OriginalKey) -> io::Result<Option<Vec<u8>>> {
@@ -145,9 +435,13 @@ impl Cache {
 
     fn save_original(&self, key: OriginalKey, png: &[u8]) -> io::Result<()> {
         check_png_size(png.len())?;
+        self.write_private(&self.path_for(key), png)
+    }
+
+    fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         create_private_dir(&self.root)?;
-        let path = self.path_for(key);
-        let temp = path.with_extension("png.tmp");
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".tmp");
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -156,9 +450,9 @@ impl Cache {
             options.mode(0o600);
         }
         let mut file = options.open(&temp)?;
-        let written = file.write_all(png).and_then(|()| file.sync_all());
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
-        let result = written.and_then(|()| fs::rename(&temp, &path));
+        let result = written.and_then(|()| fs::rename(&temp, path));
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
@@ -184,7 +478,7 @@ impl Cache {
             Err(error) => return Err(error),
         };
         let mut png = Vec::new();
-        file.take(MAX_UPLOAD_BYTES as u64 + 1)
+        file.take(MAX_ORIGINAL_BYTES as u64 + 1)
             .read_to_end(&mut png)?;
         zip_original(&png).map(Some)
     }
@@ -207,6 +501,44 @@ impl Cache {
         }
         Ok(())
     }
+}
+
+fn preview_png(png: &[u8], limit: usize) -> Result<Vec<u8>, &'static str> {
+    let mut reader = ImageReader::with_format(Cursor::new(png), ImageFormat::Png);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let failed = "I couldn't prepare a smaller preview of the retouched photo.";
+    let image = reader.decode().map_err(|_| failed)?;
+    let mut side = image.width().max(image.height());
+    let mut size = png.len();
+    // PNG size varies with detail. Estimate the new pixel count, then check
+    // actual bytes. Always resample from the original to avoid cumulative blur.
+    for _ in 0..4 {
+        let scale = (limit as f64 / size as f64).sqrt() * 0.95;
+        side = ((f64::from(side) * scale) as u32).max(1);
+        // The filtered resizer uses a full-width floating-point buffer. For very
+        // large inputs, thumbnailing averages pixels without that allocation.
+        let preview = if image.width() * image.height() > 4096 * 4096 {
+            image.thumbnail(side, side)
+        } else {
+            image.resize(side, side, FilterType::Triangle)
+        };
+        let mut bytes = Vec::new();
+        preview
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .map_err(|_| failed)?;
+        if bytes.len() <= limit {
+            return Ok(bytes);
+        }
+        if side == 1 {
+            break;
+        }
+        size = bytes.len();
+    }
+    Err(IMAGE_TOO_LARGE)
 }
 
 fn is_cache_directory(path: &Path) -> io::Result<bool> {
@@ -240,12 +572,18 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 }
 
 fn is_cache_file(name: &str) -> bool {
-    let Some(stem) = name
-        .strip_suffix(".png")
-        .or_else(|| name.strip_suffix(".png.tmp"))
-    else {
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    let Some((stem, suffix)) = name.split_once('.') else {
         return false;
     };
+    if !matches!(suffix, "png" | "audit.json")
+        && !matches!(
+            suffix.split_once('.'),
+            Some(("source" | "reference", "png" | "jpg" | "webp"))
+        )
+    {
+        return false;
+    }
     let mut ids = stem.split('-');
     (0..4).all(|_| {
         ids.next()
@@ -266,7 +604,7 @@ fn remove_expired(path: &Path, now: SystemTime) -> io::Result<()> {
 }
 
 fn check_png_size(size: usize) -> io::Result<()> {
-    if size == 0 || size > MAX_UPLOAD_BYTES {
+    if size == 0 || size > MAX_ORIGINAL_BYTES {
         return Err(io::Error::other(
             "Retouched PNG exceeds the cache size limit or is empty",
         ));
@@ -329,13 +667,28 @@ mod tests {
         }
     }
 
+    async fn exported_png(cache: &Cache) -> Vec<u8> {
+        let archive = cache.load_zip(key()).await.unwrap().unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(archive)).unwrap();
+        assert_eq!(zip.len(), 1);
+        let mut exported = Vec::new();
+        zip.by_name("retouched-photo.png")
+            .unwrap()
+            .read_to_end(&mut exported)
+            .unwrap();
+        exported
+    }
+
     #[test]
     fn only_an_exact_phrase_and_direct_bot_retouch_are_export_candidates() {
         use serenity::all::{ChannelId, GuildId, MessageId, UserId};
 
         assert!(is_export_request("  EXPORT to zip  "));
+        assert!(is_export_request("  export ZIP  "));
         assert!(!is_export_request("How do I export to zip?"));
         assert!(!is_export_request("export to zip please"));
+        assert!(!is_export_request("export zip please"));
+        assert!(!is_export_request("export my zip"));
         let mut result = Message::default();
         result.author.id = UserId::new(42);
         result.id = MessageId::new(3);
@@ -365,8 +718,191 @@ mod tests {
         result.attachments[0].filename = "generated-image.png".to_owned();
         assert!(export_key(&reply, &result, 42).is_none());
         result.attachments.clear();
+        result.content = PHOTO_UPLOAD_FAILED.to_owned();
+        assert_eq!(export_key(&reply, &result, 42), Some(key()));
         result.content = "I couldn't attach the retouched photo. Reply directly with `export to zip` within 24 hours to download the original.".to_owned();
         assert_eq!(export_key(&reply, &result, 42), Some(key()));
+        result.content = "The generated image was too large to attach to Discord.".to_owned();
+        assert_eq!(export_key(&reply, &result, 42), Some(key()));
+        assert!(export_key(&reply, &result, 99).is_none());
+    }
+
+    #[tokio::test]
+    async fn audit_inputs_keep_their_bytes_and_stay_out_of_the_zip() {
+        let temp = TempCache::new();
+        let cache = temp.cache();
+        let source = b"\xff\xd8\xff\xe0source";
+        let style = b"RIFF\x0c\0\0\0WEBPreference";
+        for (role, bytes, mime, suffix) in [
+            (
+                InputRole::Source,
+                source.as_slice(),
+                "image/jpeg",
+                "source.jpg",
+            ),
+            (
+                InputRole::Reference,
+                style.as_slice(),
+                "image/webp",
+                "reference.webp",
+            ),
+        ] {
+            let data = cache
+                .prepare_input(key(), role, bytes.to_vec())
+                .await
+                .unwrap();
+            assert_eq!(data, crate::forum::data_url(mime, bytes));
+            let path = temp.0.join(format!("1-2-3-4.{suffix}"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        assert!(temp.cache().load_zip(key()).await.unwrap().is_none());
+        cache.save_original(key(), b"edited PNG").unwrap();
+        cache
+            .record_outcome(key(), 9, AuditOutcome::Delivered)
+            .await;
+        assert_eq!(exported_png(&temp.cache()).await, b"edited PNG");
+        let source_path = temp.0.join("1-2-3-4.source.jpg");
+        let old = SystemTime::now() - Duration::from_secs(86_401);
+        OpenOptions::new()
+            .write(true)
+            .open(&source_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let restarted = temp.cache();
+        assert_eq!(exported_png(&restarted).await, b"edited PNG");
+        restarted.prune(SystemTime::now()).unwrap();
+        assert!(!source_path.exists());
+        assert!(temp.0.join("1-2-3-4.reference.webp").is_file());
+        assert!(temp.0.join("1-2-3-4.audit.json").is_file());
+        assert!(restarted.path_for(key()).is_file());
+    }
+
+    #[tokio::test]
+    async fn a_failed_edit_keeps_the_input_and_private_outcome_without_a_zip() {
+        let temp = TempCache::new();
+        let cache = temp.cache();
+        let mut source = Vec::new();
+        image::RgbImage::new(1, 1)
+            .write_to(&mut Cursor::new(&mut source), ImageFormat::Png)
+            .unwrap();
+        let request = 1234567890123456789;
+        let before = time::OffsetDateTime::now_utc().unix_timestamp();
+        let url = cache
+            .prepare_input(key(), InputRole::Source, source.clone())
+            .await
+            .unwrap();
+        assert_eq!(url, crate::forum::data_url("image/png", &source));
+        cache
+            .record_outcome(key(), request, AuditOutcome::ProcessingFailed)
+            .await;
+        assert_eq!(fs::read(temp.0.join("1-2-3-4.source.png")).unwrap(), source);
+        let record_path = temp.0.join("1-2-3-4.audit.json");
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        let recorded = record["recorded_at_unix"].as_i64().unwrap();
+        assert!((before..=time::OffsetDateTime::now_utc().unix_timestamp()).contains(&recorded));
+        assert_eq!(
+            record,
+            serde_json::json!({
+                "guild_id":"1", "channel_id":"2", "requester_id":"4",
+                "request_message_id":"1234567890123456789", "result_message_id":"3",
+                "recorded_at_unix":recorded, "outcome":"processing_failed"
+            })
+        );
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
+        assert!(temp.cache().load_zip(key()).await.unwrap().is_none());
+        temp.cache()
+            .prune(SystemTime::now() + Duration::from_secs(86_401))
+            .unwrap();
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn rejected_or_oversized_inputs_are_never_saved() {
+        let temp = TempCache::new();
+        let mut oversized = b"\x89PNG\r\n\x1a\n".to_vec();
+        oversized.resize(5 * 1024 * 1024 + 1, 0);
+        for bytes in [vec![], b"text".to_vec(), b"GIF89a".to_vec(), oversized] {
+            assert!(temp
+                .cache()
+                .prepare_input(key(), InputRole::Source, bytes)
+                .await
+                .is_err());
+        }
+        assert!(!temp.0.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retouch_over_eight_mib_can_be_delivered_and_exported_unchanged() {
+        let temp = TempCache::new();
+        let original = vec![0x42; 9 * 1024 * 1024];
+        let (caption, attachment, cached) = temp
+            .cache()
+            .prepare_photo(key(), original.clone(), original.len())
+            .await
+            .unwrap();
+        assert!(cached);
+        assert!(caption.contains("export to zip"));
+        assert!(attachment.data == original);
+        assert!(exported_png(&temp.cache()).await == original);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_retouch_gets_a_smaller_png_but_exports_the_original() {
+        use rand::{RngCore, SeedableRng};
+        let temp = TempCache::new();
+        let mut pixels = image::RgbaImage::new(256, 128);
+        rand::rngs::StdRng::seed_from_u64(42).fill_bytes(pixels.as_mut());
+        let mut original = Vec::new();
+        pixels
+            .write_to(&mut Cursor::new(&mut original), image::ImageFormat::Png)
+            .unwrap();
+        let limit = 32 * 1024;
+        assert!(original.len() > limit);
+        let (caption, attachment, cached) = temp
+            .cache()
+            .prepare_photo(key(), original.clone(), limit)
+            .await
+            .unwrap();
+        assert!(cached);
+        assert!(caption.contains("preview"));
+        assert!(caption.contains("export to zip"));
+        assert_eq!(attachment.filename, "retouched-photo.png");
+        assert!(attachment.data.len() <= limit);
+        let preview = image::load_from_memory(&attachment.data).unwrap();
+        assert!(preview.color().has_alpha());
+        assert!(preview.width() > 1 && preview.width() < 256);
+        assert!(preview.width().abs_diff(2 * preview.height()) <= 1);
+        assert!(exported_png(&temp.cache()).await == original);
+    }
+
+    #[tokio::test]
+    async fn an_impossible_preview_offers_zip_only_when_the_original_was_saved() {
+        let temp = TempCache::new();
+        let mut original = Vec::new();
+        image::RgbImage::new(1, 1)
+            .write_to(&mut Cursor::new(&mut original), ImageFormat::Png)
+            .unwrap();
+        let cache = temp.cache();
+        let notice = cache
+            .prepare_photo(key(), original.clone(), 1)
+            .await
+            .unwrap_err();
+        assert_eq!(notice, PHOTO_UPLOAD_FAILED);
+        assert!(notice.contains("Export ZIP"));
+        assert_eq!(exported_png(&cache).await, original);
+        let blocked = Cache::new(cache.path_for(key()));
+        let notice = blocked.prepare_photo(key(), original, 1).await.unwrap_err();
+        assert!(!notice.contains("export to zip"));
     }
 
     #[tokio::test]
@@ -376,42 +912,212 @@ mod tests {
         let blocked = temp.0.join("file");
         fs::write(&blocked, b"existing").unwrap();
         let png = b"original output".to_vec();
+        let cache = Cache::new(blocked);
+        let url = cache
+            .prepare_input(key(), InputRole::Source, b"\xff\xd8\xff".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(url, "data:image/jpeg;base64,/9j/");
         let (caption, attachment, cached) =
-            Cache::new(blocked).prepare_photo(key(), png.clone()).await;
+            cache.prepare_photo(key(), png.clone(), 1024).await.unwrap();
         assert!(!cached);
         assert!(caption.contains("ZIP export is unavailable"));
         assert_eq!(attachment.filename, "retouched-photo.png");
         assert_eq!(attachment.data, png);
     }
 
-    #[tokio::test]
-    async fn a_failed_discord_upload_leaves_the_original_available() {
-        use tokio::io::AsyncWriteExt;
+    fn zip_button() -> serenity::all::ComponentInteraction {
+        use serenity::all::{ChannelId, GuildId, MessageId, User, UserId};
+        let mut message = Message::default();
+        message.guild_id = Some(GuildId::new(1));
+        message.channel_id = ChannelId::new(2);
+        message.id = MessageId::new(3);
+        message.author.id = UserId::new(42);
+        message.author.bot = true;
+        message.content = PHOTO_UPLOAD_FAILED.into();
+        let mut user = User::default();
+        user.id = UserId::new(4);
+        serde_json::from_value(serde_json::json!({
+            "id": 100, "application_id": 42, "guild_id": 1, "channel_id": 2,
+            "data":{"component_type":2, "custom_id":"retouch-export-zip"},
+            "user":user, "message":message, "token":"mock", "version":1,
+            "locale":"en-US", "entitlements":[], "attachment_size_limit":8388608
+        }))
+        .unwrap()
+    }
 
+    #[test]
+    fn a_zip_button_requires_a_verified_result_in_the_same_guild_and_channel() {
+        use serenity::all::{ChannelId, GuildId};
+        let mut button = zip_button();
+        assert_eq!(button_key(&button, 42), Some(key()));
+        assert!(button_key(&button, 0).is_none());
+        assert!(button_key(&button, 100).is_none());
+        button.guild_id = None;
+        assert!(button_key(&button, 42).is_none());
+        button.guild_id = Some(GuildId::new(99));
+        assert!(button_key(&button, 42).is_none());
+        button.guild_id = Some(GuildId::new(1));
+        button.channel_id = ChannelId::new(99);
+        assert!(button_key(&button, 42).is_none());
+        button.channel_id = ChannelId::new(2);
+        button.data.custom_id = "retouch-export-zip:4".into();
+        assert!(button_key(&button, 42).is_none());
+    }
+
+    #[tokio::test]
+    async fn zip_button_sends_a_private_download_only_to_the_original_requester() {
+        let temp = TempCache::new();
+        temp.cache().save_original(key(), b"finished PNG").unwrap();
+        let mut button = zip_button();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = serenity::http::HttpBuilder::new("test-token")
+            .application_id(serenity::all::ApplicationId::new(42))
+            .proxy(format!("http://{}", listener.local_addr().unwrap()))
+            .ratelimiter_disabled(true)
+            .build();
+        for requester in [4, 5] {
+            button.user.id = serenity::all::UserId::new(requester);
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let ack = crate::tests::read_model_request(&mut socket).await.unwrap();
+                assert_eq!(ack["type"], 5);
+                assert_eq!(ack["data"]["flags"], 64);
+                crate::tests::send_model_response(&mut socket, 204, "").await;
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let sent = crate::tests::read_http_request(&mut socket).await;
+                crate::tests::send_model_response(
+                    &mut socket,
+                    200,
+                    &serde_json::to_string(&Message::default()).unwrap(),
+                )
+                .await;
+                sent
+            };
+            let cache = temp.cache();
+            let (sent, delivery) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(3), server),
+                cache.export_button(&http, &button, 42)
+            );
+            delivery.unwrap();
+            let sent = sent.unwrap();
+            assert!(sent.starts_with(b"PATCH "));
+            if requester == 4 {
+                let start = sent.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+                assert!(sent[start..].starts_with(&zip_original(b"finished PNG").unwrap()));
+            } else {
+                let text = String::from_utf8_lossy(&sent);
+                assert!(text.contains("member who requested"));
+                assert!(!text.contains("retouched-photo.zip"));
+            }
+        }
+    }
+
+    async fn zip_server(
+        statuses: &'static [u16],
+    ) -> (serenity::http::Http, tokio::task::JoinHandle<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = serenity::http::HttpBuilder::new("test-token")
+            .application_id(serenity::all::ApplicationId::new(42))
             .proxy(format!("http://{}", listener.local_addr().unwrap()))
             .ratelimiter_disabled(true)
             .build();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            crate::tests::read_http_request(&mut socket).await;
-            let error = r#"{"code":40005,"message":"Request entity too large"}"#;
-            socket.write_all(format!(
-                "HTTP/1.1 413 Content Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
-                error.len()
-            ).as_bytes()).await.unwrap();
+            let mut last = Vec::new();
+            for &status in statuses {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                last = crate::tests::read_http_request_up_to(&mut socket, 25 * 1024 * 1024).await;
+                let body = if status == 413 {
+                    r#"{"code":40005,"message":"Request entity too large"}"#.to_owned()
+                } else {
+                    serde_json::to_string(&Message::default()).unwrap()
+                };
+                crate::tests::send_model_response(&mut socket, status, &body).await;
+            }
+            last
         });
+        (http, server)
+    }
+
+    #[tokio::test]
+    async fn a_zip_rejected_for_size_is_delivered_in_joinable_parts() {
+        let (http, server) = zip_server(&[413, 200]).await;
+        let archive = zip_original(&vec![0xa5; 9 * 1024 * 1024]).unwrap();
+        let mut reply = Message::default();
+        reply.channel_id = serenity::all::ChannelId::new(2);
+        Destination::Reply(&reply)
+            .upload(&http, archive.clone())
+            .await
+            .unwrap();
+        let sent = server.await.unwrap();
+        assert_archive_parts(&sent, &archive, 8 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_zip_button_uses_the_current_file_limit_without_retrying_the_full_zip() {
+        let (http, server) = zip_server(&[200]).await;
+        let mut button = zip_button();
+        button.attachment_size_limit = 1024;
+        let archive = zip_original(&vec![0x53; 2048]).unwrap();
+        Destination::Private(&button)
+            .upload(&http, archive.clone())
+            .await
+            .unwrap();
+        let sent = server.await.unwrap();
+        assert_archive_parts(&sent, &archive, 1024);
+    }
+
+    #[tokio::test]
+    async fn an_impossible_zip_button_limit_is_rejected_before_sending() {
+        let mut button = zip_button();
+        let http = serenity::http::HttpBuilder::new("test-token")
+            .application_id(button.application_id)
+            .proxy("http://127.0.0.1:1")
+            .ratelimiter_disabled(true)
+            .build();
+        for limit in [0, 1] {
+            button.attachment_size_limit = limit;
+            let error = Destination::Private(&button)
+                .upload(&http, zip_original(b"original").unwrap())
+                .await
+                .unwrap_err();
+            assert!(matches!(*error, serenity::Error::Other(_)));
+        }
+    }
+
+    fn assert_archive_parts(sent: &[u8], archive: &[u8], part_bytes: usize) {
+        let mut remaining = sent;
+        for (index, bytes) in archive.chunks(part_bytes).enumerate() {
+            let filename = format!("filename=\"retouched-photo.zip.{:03}\"", index + 1);
+            let header = remaining
+                .windows(filename.len())
+                .position(|w| w == filename.as_bytes())
+                .unwrap();
+            let body = remaining[header..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap();
+            remaining = remaining[header + body + 4..].strip_prefix(bytes).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_discord_upload_leaves_the_original_available() {
+        let (http, server) = zip_server(&[413]).await;
         let temp = TempCache::new();
         let cache = temp.cache();
         cache.save_original(key(), b"original").unwrap();
         let archive = cache.load_zip(key()).await.unwrap().unwrap();
         let mut reply = Message::default();
         reply.channel_id = serenity::all::ChannelId::new(2);
-        assert!(upload(&http, &reply, archive.clone()).await.is_err());
+        assert!(Destination::Reply(&reply)
+            .upload(&http, archive.clone())
+            .await
+            .is_err());
         server.await.unwrap();
         assert_eq!(cache.load_zip(key()).await.unwrap(), Some(archive));
     }
@@ -457,6 +1163,47 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_expires_audit_inputs_and_partial_writes_whole_day_after_each_save() {
+        let temp = TempCache::new();
+        let cache = temp.cache();
+        fs::create_dir(&temp.0).unwrap();
+        let audit_files = [
+            "1-2-3-4.source.jpg",
+            "1-2-3-4.reference.png",
+            "1-2-3-4.source.webp.tmp",
+            "1-2-3-4.reference.webp.tmp",
+            "1-2-3-4.audit.json",
+            "1-2-3-4.audit.json.tmp",
+        ];
+        let unrelated = [
+            "1-2-3-4.unknown.png",
+            "1-2-3-4.source.txt",
+            "1-2-3-4.reference.png.bak",
+            "1-2-3-4.json",
+            "bad-2-3-4.source.jpg",
+        ];
+        let saved_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for name in audit_files.iter().chain(&unrelated) {
+            File::create(temp.0.join(name))
+                .unwrap()
+                .set_modified(saved_at)
+                .unwrap();
+        }
+        let expires = saved_at + Duration::from_secs(86_400);
+        cache.prune(expires - Duration::from_secs(1)).unwrap();
+        for name in audit_files {
+            assert!(temp.0.join(name).exists(), "{name}");
+        }
+        cache.prune(expires).unwrap();
+        for name in audit_files {
+            assert!(!temp.0.join(name).exists(), "{name}");
+        }
+        for name in unrelated {
+            assert!(temp.0.join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
     fn cleanup_removes_expired_originals_and_leaves_other_files() {
         let temp = TempCache::new();
         let cache = temp.cache();
@@ -472,9 +1219,13 @@ mod tests {
     }
 
     #[test]
-    fn an_eight_mib_png_fits_with_its_zip_headers() {
-        let archive = zip_original(&vec![0xa5; 8 * 1024 * 1024]).unwrap();
-        assert!(archive.len() > 8 * 1024 * 1024);
+    fn the_largest_original_fits_with_its_zip_headers() {
+        let mut png = vec![0xa5; 24 * 1024 * 1024];
+        let archive = zip_original(&png).unwrap();
+        assert!(archive.len() > png.len());
         assert!(archive.len() <= MAX_ZIP_BYTES);
+        assert!(archive.len() < 25 * 1024 * 1024);
+        png.push(0);
+        assert!(zip_original(&png).is_err());
     }
 }

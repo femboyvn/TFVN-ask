@@ -6,6 +6,7 @@ use crate::knowledge;
 use crate::plan;
 use crate::plot;
 use crate::quiz;
+use crate::rag;
 use crate::schedule;
 use rand::{rngs::OsRng, Rng};
 use reqwest::Client;
@@ -34,7 +35,7 @@ fn schedule_definition(edit: bool) -> Value {
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name":"weather",
             "description":"Look up current model-based weather and the next seven days for a city. Use for current weather, clothes, travel, meetings, events, and plans that bad weather could affect. If a meeting day and hour are known, pass them for an hour-specific forecast. Ask for a city if none is known; never guess the member's location.",
@@ -207,11 +208,19 @@ pub fn tool_definitions() -> Vec<Value> {
             },"required":["prompt"],"additionalProperties":false}
         }),
         quiz::tool_definition(quiz::ToolPhase::Setup),
-    ]
+    ];
+    tools.extend(rag::tool_definitions());
+    tools
 }
 
-pub async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Value, String> {
+pub async fn call(
+    client: &Client,
+    documents: &rag::Store,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, String> {
     match name {
+        name if rag::is_tool(name) => documents.call(name, arguments).await,
         quiz::TOOL => Err("Quiz actions require the current Discord turn.".into()),
         "weather" => call_weather(client, arguments).await,
         "quote" => call_quote(client, arguments).await,
@@ -1015,6 +1024,13 @@ fn parse_quote(payload: &Value, kind: &str, endpoint: &str) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn call(client: &Client, name: &str, arguments: &Value) -> Result<Value, String> {
+        let store = rag::Store::new(
+            std::env::temp_dir().join(format!("knowsphere-skills-{}", std::process::id())),
+        );
+        super::call(client, &store, name, arguments).await
+    }
 
     #[test]
     fn parses_current_weather_and_forecast() {

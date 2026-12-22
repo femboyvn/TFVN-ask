@@ -6,9 +6,16 @@ services:
     image: knowsphere
     env_file:
       - .env
+    environment:
+      ENDPOINTS_CONFIG: /etc/knowsphere/endpoints.json
     volumes:
       - knowsphere-data:/data
-      - ./endpoints.json:/data/endpoints.json:ro
+      - type: bind
+        source: ./endpoints.json
+        target: /etc/knowsphere/endpoints.json
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped
 
 volumes:

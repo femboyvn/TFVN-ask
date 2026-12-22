@@ -51,11 +51,33 @@ cargo run --locked --release
 
 The bot logs in and prints `KnownSphere Bot is ready` on stderr. Stop it with Ctrl-C.
 
-Docker builds a release binary and runs it as `knowsphere` (uid 10001) with the data directory `/data`:
+### Docker Compose
+
+Put `.env` and `endpoints.json` beside `compose.yaml` on the Docker host. For a new installation, copy `endpoints.example.json` to `endpoints.json` and configure the providers and models. Keep keys in `.env` using `api_key_env`. The container runs as `knowsphere` (UID 10001) and needs read access to the file.
+
+Compose mounts the file read-only at `/etc/knowsphere/endpoints.json` and sets `ENDPOINTS_CONFIG` to that path, overriding the value in `.env`. The `knowsphere-data` volume stays at `/data` for conversations, memories, forum state and other persistent data.
+
+```bash
+test -f ./endpoints.json && docker compose up -d --build knowsphere
+```
+
+If Docker reports **not a directory** for the old `/data/endpoints.json` mount, check `./endpoints.json` on the host. If it is a directory, move it aside and restore the real JSON file. If it is missing, restore it before starting Compose. Leave the existing data volume intact, including any old `/data/endpoints.json` directory. After updating `compose.yaml`, recreate the service with the same Compose project name to reuse the volume.
+
+```bash
+test -f ./endpoints.json && docker compose up -d --force-recreate knowsphere
+docker compose ps knowsphere
+```
+
+### Standalone Docker
+
+To use the same endpoint file without Compose, run the following from the directory containing `.env` and `endpoints.json`.
 
 ```bash
 docker build -t knowsphere .
-docker run --rm --env-file .env -v knowsphere-data:/data knowsphere
+docker run --rm --env-file .env \
+  --env ENDPOINTS_CONFIG=/etc/knowsphere/endpoints.json \
+  --mount type=bind,source="$PWD/endpoints.json",target=/etc/knowsphere/endpoints.json,readonly \
+  -v knowsphere-data:/data knowsphere
 ```
 
 The image sets `CONVERSATION_STORE_PATH` and `MEMORY_STORE_PATH` under `/data`. Forum state is written in the working directory, which is `/data` in the image, so it stays on the volume too.

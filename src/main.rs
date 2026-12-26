@@ -5,6 +5,7 @@ mod export;
 mod formula;
 mod forum;
 mod image_generation;
+mod image_input;
 mod knowledge;
 mod mcp;
 mod model_lock;
@@ -210,6 +211,7 @@ const IMAGE_GENERATION_NOTE: &str = r#"
 Use generate_image when the latest member message directly asks you to create a new image now.
 Use retouch_image when the latest member message asks you to retouch or adjust an existing photo.
 The bot selects the photo attached to the message or to its direct reply target.
+The bot automatically prepares larger photos. Ask for a smaller copy only if preparation fails.
 For retouch_image pass the requested changes, or ask for a subtle natural retouch when
 the member gives no directions. For generate_image pass the visual brief.
 Use retouch_with_reference when the latest member message asks to retouch a source using
@@ -354,8 +356,20 @@ enum ChatPrompt<'a> {
     Forum {
         current: &'a ForumMessage,
         skipped: &'a [forum::AttachmentSkip],
-        downloads: &'a [forum::DownloadResult],
+        downloads: &'a mut [forum::DownloadResult],
     },
+}
+
+// Serialize the message slice directly. A JSON value built from it would
+// duplicate every base64 image for each model round.
+#[derive(serde::Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: &'a [Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [Value]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
 }
 
 impl<'a> From<&'a Value> for ChatPrompt<'a> {
@@ -881,11 +895,12 @@ impl State {
         limit: Duration,
     ) -> Result<Value, String> {
         let pending = async {
-            let mut body = json!({"model": attempt.model, "messages": messages});
-            if let Some(tools) = tools {
-                body["tools"] = json!(tools);
-                body["tool_choice"] = json!("auto");
-            }
+            let body = ChatRequest {
+                model: &attempt.model,
+                messages,
+                tools,
+                tool_choice: tools.map(|_| "auto"),
+            };
             let response = self
                 .http
                 .post(&attempt.url)
@@ -1023,7 +1038,7 @@ impl State {
         prompt: impl Into<ChatPrompt<'a>>,
         scope: ChatScope<'_>,
         action: &MemoryAction,
-        history_override: Option<&[Value]>,
+        history_override: Option<Vec<Value>>,
         model: Option<&str>,
         channel_facts: &skills::ChannelFacts,
     ) -> Result<GeneratedReply, String> {
@@ -1122,7 +1137,7 @@ impl State {
                 }));
             }
         } else if let Some(history) = history_override {
-            messages.extend(history.iter().cloned());
+            messages.extend(history);
         } else if context.enabled {
             for message in &context.history {
                 messages.push(serde_json::to_value(message).map_err(|error| error.to_string())?);
@@ -3243,8 +3258,9 @@ async fn download_forum_attachments(
     plan: &forum::FetchPlan,
 ) -> Vec<forum::DownloadResult> {
     let mut downloads = Vec::with_capacity(plan.fetch.len());
+    let image_limit = plan.image_byte_limit();
     for attachment in &plan.fetch {
-        downloads.push(download_forum_attachment(http, attachment).await);
+        downloads.push(download_forum_attachment(http, attachment, image_limit).await);
     }
     downloads
 }
@@ -3252,12 +3268,22 @@ async fn download_forum_attachments(
 async fn download_forum_attachment(
     http: &reqwest::Client,
     attachment: &forum::ForumAttachment,
+    image_limit: usize,
 ) -> forum::DownloadResult {
     let class = forum::classify_attachment(&attachment.filename, &attachment.content_type);
     let Some(limit) = forum::attachment_byte_limit(class) else {
         return forum::DownloadResult::failed(attachment.id, "unsupported type");
     };
-    download_attachment(http, attachment.id, &attachment.url, attachment.size, limit).await
+    let download =
+        download_attachment(http, attachment.id, &attachment.url, attachment.size, limit);
+    if class == forum::AttachmentClass::Image {
+        let _slot = match image_input::processing_slot().await {
+            Ok(slot) => slot,
+            Err(reason) => return forum::DownloadResult::failed(attachment.id, reason),
+        };
+        return download.await.prepare_image(image_limit).await;
+    }
+    download.await
 }
 
 async fn download_attachment(
@@ -3277,7 +3303,14 @@ async fn download_attachment(
         };
         return forum::DownloadResult::failed(id, reason);
     }
-    let response = http.get(url).timeout(Duration::from_secs(20)).send().await;
+    // Allow large originals more time while retaining the normal 20s timeout
+    // for documents and small photos.
+    let seconds = size.div_ceil(1024 * 1024).clamp(20, 120);
+    let response = http
+        .get(url)
+        .timeout(Duration::from_secs(seconds))
+        .send()
+        .await;
     let Ok(response) = response else {
         eprintln!("Could not download Discord attachment {}", id);
         return forum::DownloadResult::failed(id, "could not be downloaded");
@@ -3290,15 +3323,13 @@ async fn download_attachment(
         );
         return forum::DownloadResult::failed(id, "could not be downloaded");
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit)
-    {
+    let length = response.content_length().unwrap_or_default();
+    if length > size {
         return forum::DownloadResult::failed(id, "too large to read");
     }
     let mut response = response;
-    let mut body = Vec::new();
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut body = Vec::with_capacity(length as usize);
+    let limit_usize = usize::try_from(size).unwrap_or(usize::MAX);
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
@@ -4748,15 +4779,15 @@ impl Handler {
             ready.phase = Some(PlanPhase::Revision);
             ready.fetch_plan = forum::plan_attachment_fetches(&[], &ready.current.attachments);
         }
-        let downloads = download_forum_attachments(&self.state.http, &ready.fetch_plan).await;
+        let mut downloads = download_forum_attachments(&self.state.http, &ready.fetch_plan).await;
         let history_messages = match revision {
             Some(plan) => vec![plan],
-            None => forum::history_payloads(&ready.history, &ready.fetch_plan, &downloads),
+            None => forum::history_payloads(&ready.history, &ready.fetch_plan, &mut downloads),
         };
         let prompt = ChatPrompt::Forum {
             current: &ready.current,
             skipped: &ready.fetch_plan.skipped,
-            downloads: &downloads,
+            downloads: &mut downloads,
         };
         let memory_text =
             (!ready.current.content.is_empty()).then_some(ready.typed_for_memory.as_str());
@@ -4784,7 +4815,7 @@ impl Handler {
                     retouch_attachments: retouch_attachments(message, source),
                 },
                 &action,
-                Some(&history_messages),
+                Some(history_messages),
                 Some(&ready.model),
                 &channel_facts,
             )
@@ -5172,7 +5203,7 @@ impl Handler {
                     retouch_attachments: retouch_attachments(message, context.last()),
                 },
                 &action,
-                revision.as_ref().map(std::slice::from_ref),
+                revision.map(|plan| vec![plan]),
                 Some(&model),
                 &channel_facts,
             )
@@ -6441,8 +6472,8 @@ impl Handler {
         }
         let history = forum::build_context(u64::MAX, &starter_view, &recent, bot_id);
         let plan = forum::plan_attachment_fetches(&history, &[]);
-        let downloads = download_forum_attachments(&self.state.http, &plan).await;
-        let history_messages = forum::history_payloads(&history, &plan, &downloads);
+        let mut downloads = download_forum_attachments(&self.state.http, &plan).await;
+        let history_messages = forum::history_payloads(&history, &plan, &mut downloads);
         let channel_facts = resolve_channel_facts(ctx.http.as_ref(), &thread, guild).await;
         let model = model_lock::chat_model_label(
             self.state.model_locks.get(&guard.key).as_deref(),
@@ -6469,7 +6500,7 @@ impl Handler {
                     retouch_attachments: image_generation::RetouchAttachments::default(),
                 },
                 &MemoryAction::default(),
-                Some(&history_messages),
+                Some(history_messages),
                 Some(&model),
                 &channel_facts,
             )
@@ -11168,7 +11199,7 @@ Can you show me the answer key?",
                 &json!(text),
                 scope,
                 &MemoryAction::default(),
-                Some(history),
+                Some(history.to_vec()),
                 Some(&model),
                 &facts(),
             )
@@ -11203,7 +11234,7 @@ Can you show me the answer key?",
                     &prompt,
                     scope,
                     &MemoryAction::default(),
-                    Some(&history),
+                    Some(history.clone()),
                     None,
                     &facts(),
                 )
@@ -12375,7 +12406,7 @@ Can you show me the answer key?",
                     ..member_scope(true)
                 },
                 &MemoryAction::default(),
-                Some(&[]),
+                Some(vec![]),
                 None,
                 &facts(),
             )
@@ -12628,7 +12659,7 @@ Can you show me the answer key?",
                 &prompt,
                 scope,
                 &MemoryAction::default(),
-                Some(&history),
+                Some(history.to_vec()),
                 None,
                 &facts(),
             )
@@ -12766,7 +12797,7 @@ Can you show me the answer key?",
                     ..member_scope(true)
                 },
                 &MemoryAction::default(),
-                Some(&history),
+                Some(history.to_vec()),
                 None,
                 &facts(),
             )
@@ -12834,7 +12865,7 @@ Can you show me the answer key?",
                         ..member_scope(true)
                     },
                     &MemoryAction::default(),
-                    Some(&history),
+                    Some(history.to_vec()),
                     None,
                     &facts(),
                 )
@@ -12946,7 +12977,7 @@ Can you show me the answer key?",
                     &json!(format!("{latest}\nAttached file: server rules for Freesia")),
                     scope,
                     &MemoryAction::default(),
-                    Some(&history),
+                    Some(history.to_vec()),
                     None,
                     &facts(),
                 )
@@ -13117,7 +13148,7 @@ Can you show me the answer key?",
             let prompt = ChatPrompt::Forum {
                 current: &current,
                 skipped: &[],
-                downloads: &[],
+                downloads: &mut [],
             };
             state
                 .generate_chat_response(
@@ -13127,7 +13158,7 @@ Can you show me the answer key?",
                         ..member_scope(false)
                     },
                     &MemoryAction::default(),
-                    Some(&history),
+                    Some(history.to_vec()),
                     None,
                     &facts(),
                 )
@@ -13293,7 +13324,7 @@ Can you show me the answer key?",
                 &json!("What next?"),
                 scope,
                 &action,
-                Some(&history),
+                Some(history.to_vec()),
                 None,
                 &facts(),
             )
@@ -13524,9 +13555,9 @@ Can you show me the answer key?",
             ],
             skipped: Vec::new(),
         };
-        let downloads = download_forum_attachments(&http, &plan).await;
+        let mut downloads = download_forum_attachments(&http, &plan).await;
         assert_eq!(downloads.len(), 4);
-        let rendered = forum::model_content("Ada:", &plan.fetch, &[], &downloads).to_string();
+        let rendered = forum::model_content("Ada:", &plan.fetch, &[], &mut downloads).to_string();
         assert!(rendered.contains("unsupported type"));
         assert!(rendered.contains("is empty"));
         assert!(rendered.contains("too large"));

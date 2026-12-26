@@ -1,3 +1,4 @@
+use crate::image_input;
 use crate::retouch_zip::{AuditOutcome, Cache, InputRole, OriginalKey, PHOTO_UPLOAD_FAILED};
 use crate::{component_user_id, ephemeral_notice, finish_send, replace_notice, respond, BotResult};
 use reqwest::{Client, Response, StatusCode};
@@ -20,7 +21,6 @@ const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(300);
 const MODEL: &str = "gpt-image-2.6-sunburst";
 const VISION_MODEL: &str = "gpt-6.2-sol";
 const OPENAI_URL: &str = "https://api.openai.com/v1";
-pub(crate) const MAX_PHOTO_BYTES: u64 = 5 * 1024 * 1024;
 // An edit can be larger than its Discord preview. Bound the original separately,
 // including room for base64 expansion and the rest of the JSON response.
 pub(crate) const MAX_ORIGINAL_BYTES: usize = 24 * 1024 * 1024;
@@ -113,9 +113,7 @@ pub fn prepare_request(
 impl Photo {
     fn from_attachment(photo: &Attachment) -> Result<Self, &'static str> {
         let size = u64::from(photo.size);
-        if size == 0 || size > MAX_PHOTO_BYTES {
-            return Err("Each photo must be nonempty and at most 5 MiB.");
-        }
+        image_input::check_download_size(size)?;
         if !crate::forum::is_discord_attachment_url(&photo.url) {
             return Err("I couldn't read that Discord attachment.");
         }
@@ -272,7 +270,11 @@ impl ImageGeneration {
             ] {
                 if let Some(image) = image {
                     let filename = image.filename.replace('`', "`\u{200b}");
-                    embed = embed.field(role, format!("```\n{filename}\n```"), false);
+                    let mut field = format!("```\n{filename}\n```");
+                    if image.size > image_input::MAX_EDIT_BYTES as u64 {
+                        field.push_str("\nI'll compress a copy for OpenAI without cropping.");
+                    }
+                    embed = embed.field(role, field, false);
                 }
             }
         }
@@ -518,12 +520,13 @@ impl OpenAiImages {
         key: OriginalKey,
         role: InputRole,
     ) -> Result<String, &'static str> {
+        let _slot = image_input::processing_slot().await?;
         let bytes = crate::download_attachment(
             &self.client,
             photo.id,
             &photo.url,
             photo.size,
-            MAX_PHOTO_BYTES,
+            image_input::MAX_DOWNLOAD_BYTES,
         )
         .await
         .into_bytes()
@@ -550,18 +553,19 @@ impl OpenAiImages {
             Some(_) => format!("{STYLE_REFERENCE_ROLES}\n{prompt}"),
             None => prompt,
         };
-        let images = [Some(data_url), reference_url]
+        let mut body = json!({
+            "model": MODEL, "prompt": prompt,
+            "n": 1, "size": "auto", "quality": "max",
+            "output_format": "png", "moderation": "auto"
+        });
+        body["images"] = [Some(data_url), reference_url]
             .into_iter()
             .flatten()
             .map(|url| json!({"image_url": url}))
-            .collect::<Vec<_>>();
+            .collect();
         self.post_image(
             &format!("{base_url}/images/edits"),
-            &json!({
-                "model": MODEL, "prompt": prompt, "images": images,
-                "n": 1, "size": "auto", "quality": "max",
-                "output_format": "png", "moderation": "auto"
-            }),
+            &body,
             MAX_ORIGINAL_BYTES,
         )
         .await
@@ -586,27 +590,29 @@ impl OpenAiImages {
         } else {
             RETOUCH_PROMPT.to_owned()
         };
+        let mut body = json!({
+            "model": VISION_MODEL,
+            "reasoning_effort": "xhigh",
+            "store": false,
+            "max_completion_tokens": 8192,
+            "messages": [
+                {"role":"developer","content": instructions},
+                {"role":"user"}
+            ],
+            "response_format": {"type":"json_schema","json_schema":{
+                "name":"retouch_prompt", "strict":true,
+                "schema":{"type":"object","properties":{
+                    "prompt":{"type":["string","null"]}
+                },"required":["prompt"],"additionalProperties":false}
+            }}
+        });
+        body["messages"][1]["content"] = Value::Array(content);
         let response = self
             .client
             .post(format!("{base_url}/chat/completions"))
             .bearer_auth(&self.api_key)
             .timeout(Duration::from_secs(90))
-            .json(&json!({
-                "model": VISION_MODEL,
-                "reasoning_effort": "xhigh",
-                "store": false,
-                "max_completion_tokens": 8192,
-                "messages": [
-                    {"role":"developer","content": instructions},
-                    {"role":"user","content":content}
-                ],
-                "response_format": {"type":"json_schema","json_schema":{
-                    "name":"retouch_prompt", "strict":true,
-                    "schema":{"type":"object","properties":{
-                        "prompt":{"type":["string","null"]}
-                    },"required":["prompt"],"additionalProperties":false}
-                }}
-            }))
+            .json(&body)
             .send()
             .await
             .map_err(|error| {
@@ -808,8 +814,16 @@ mod tests {
 
     #[test]
     fn reference_retouch_selects_and_validates_the_two_image_roles() {
-        let source = photo_attachment(42, "https://cdn.discordapp.com/attachments/source.jpg", 100);
-        let style = photo_attachment(43, "https://cdn.discordapp.com/attachments/style.jpg", 100);
+        let source = photo_attachment(
+            42,
+            "https://cdn.discordapp.com/attachments/source.jpg",
+            8_000_000,
+        );
+        let style = photo_attachment(
+            43,
+            "https://cdn.discordapp.com/attachments/style.jpg",
+            50_000_000,
+        );
         let directions = r#"{"prompt":"Match the warm color grade"}"#;
         let attached = [source.clone(), style.clone()];
         let both_attached = current_photos(&attached);
@@ -842,7 +856,7 @@ mod tests {
         let oversized = photo_attachment(
             45,
             "https://cdn.discordapp.com/attachments/style.jpg",
-            5 * 1024 * 1024 + 1,
+            u32::MAX,
         );
         for invalid in [same, [source.clone(), external], [source, oversized]] {
             assert!(prepare_request(
@@ -856,7 +870,11 @@ mod tests {
 
     #[test]
     fn retouch_uses_one_bounded_discord_photo() {
-        let photo = photo_attachment(42, "https://cdn.discordapp.com/attachments/photo.jpg", 100);
+        let photo = photo_attachment(
+            42,
+            "https://cdn.discordapp.com/attachments/photo.jpg",
+            5 * 1024 * 1024 + 1,
+        );
         let prompt = r#"{"prompt":"Improve the lighting"}"#;
         let request = prepare_request(
             "retouch_image",
@@ -881,12 +899,11 @@ mod tests {
             current_photos(&[photo.clone(), photo])
         )
         .is_err());
-        let oversized = photo_attachment(
-            1,
-            "https://cdn.discordapp.com/attachments/photo.jpg",
-            5 * 1024 * 1024 + 1,
-        );
-        assert!(prepare_request("retouch_image", prompt, current_photos(&[oversized])).is_err());
+        for size in [0, u32::MAX] {
+            let invalid =
+                photo_attachment(1, "https://cdn.discordapp.com/attachments/photo.jpg", size);
+            assert!(prepare_request("retouch_image", prompt, current_photos(&[invalid])).is_err());
+        }
         let external = photo_attachment(1, "https://example.com/photo.jpg", 100);
         assert!(prepare_request("retouch_image", prompt, current_photos(&[external])).is_err());
     }

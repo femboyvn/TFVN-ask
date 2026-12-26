@@ -66,9 +66,17 @@ The 🔄 reaction replays the recorded quiz reply. **Change model** on a quiz re
 
 Posts follow the forum channel's age-restricted setting. An age-restricted forum allows adult replies in every post. A forum that is not age-restricted keeps adult conversation closed. Sexual content about minors is refused in both.
 
-When preparing an answer, the bot reads the opening post and recent visible messages, including attachments. Shared context is limited to 20 messages and 16,000 characters. Images (PNG, JPEG, GIF, and WebP) and PDFs are sent to the selected model. Text files are inlined into the transcript. Other file types are named only, so the model knows they were attached but does not receive their bytes. One request includes at most 4 images, 2 PDFs, and 4 text files, at most 12 MB of attachment bytes in total, preferring the newest. An image over 5 MB, a PDF over 8 MB, or a text file over 256 KB is left unread, and text that is included is clipped to 8000 characters. Attachment text is untrusted data. A memory request still has to be in the member's own typed text; file contents are not sent to the memory router. Edits and deletions in Discord affect later answers. To start a fresh forum conversation, create another post.
+## Attachments and retouching
 
-When image generation is enabled, ask the bot to retouch one attached PNG, JPEG, or WebP photo up to 5 MiB, or reply directly to the photo in the thread. If the photo belongs to another member, mention KnownSphere or use a wake name in your reply so the bot knows you're asking it to help. Forum chat sends eligible images to the selected chat model as described above. Press **Retouch** to start the separate OpenAI analysis and Sunburst edit. KnownSphere attaches the retouched PNG to the confirmation reply.
+When preparing an answer, the bot reads the opening post and recent visible messages, including attachments. Shared context is limited to 20 messages and 16,000 characters. Edits and deletions in Discord affect later answers. To start a fresh conversation, create another post.
+
+- Attach up to four images for the selected chat model. KnownSphere accepts PNG, JPEG, WebP and the first frame of a GIF. It automatically prepares smaller copies as needed to fit [OpenAI's vision limits](https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements), including the 512 MB request limit. Other chat providers may have smaller limits.
+- Documents have a separate 12 MiB budget. The bot includes up to two PDFs of 8 MiB each and four text files of 256 KiB each. It clips each text file to 8,000 characters. Newer attachments take priority. Other file types are named only.
+- Attachment text is untrusted data. A memory request still has to be in the member's own typed text. File contents stay out of the memory router.
+
+When image generation is enabled, attach a PNG, JPEG, or WebP photo and ask the bot to retouch it, or reply directly to the photo in the thread. If the photo belongs to another member, mention KnownSphere or use a wake name in your reply. Forum chat sends eligible images to the selected chat model as described above. Press **Retouch** to start the separate OpenAI analysis and Sunburst edit. KnownSphere attaches the retouched PNG to the confirmation reply.
+
+You can send the original photo. [OpenAI requires each edit image to be under 50 MB](https://developers.openai.com/api/reference/python/resources/images/methods/edit). KnownSphere automatically converts larger photos and style references, preserving transparency and resizing without cropping when needed.
 
 To match a reference style, attach the original first and the style reference second, or reply directly to the original and attach the style reference. Describe the changes you want, then check both filenames and press **Retouch**.
 

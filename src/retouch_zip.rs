@@ -1,4 +1,5 @@
-use crate::image_generation::{IMAGE_TOO_LARGE, MAX_ORIGINAL_BYTES, MAX_PHOTO_BYTES};
+use crate::image_generation::{IMAGE_TOO_LARGE, MAX_ORIGINAL_BYTES};
+use crate::image_input;
 use image::{imageops::FilterType, ImageFormat, ImageReader, Limits};
 use serenity::all::{
     ComponentInteraction, ComponentInteractionDataKind, Http, Message, Permissions,
@@ -295,13 +296,11 @@ impl Cache {
         role: InputRole,
         bytes: Vec<u8>,
     ) -> Result<String, &'static str> {
-        if bytes.is_empty() || bytes.len() as u64 > MAX_PHOTO_BYTES {
-            return Err("Each photo must be nonempty and at most 5 MiB.");
-        }
-        let (mime, extension) = match image::guess_format(&bytes) {
-            Ok(ImageFormat::Png) => ("image/png", "png"),
-            Ok(ImageFormat::Jpeg) => ("image/jpeg", "jpg"),
-            Ok(ImageFormat::WebP) => ("image/webp", "webp"),
+        image_input::check_download_size(bytes.len() as u64)?;
+        let extension = match image::guess_format(&bytes) {
+            Ok(ImageFormat::Png) => "png",
+            Ok(ImageFormat::Jpeg) => "jpg",
+            Ok(ImageFormat::WebP) => "webp",
             _ => return Err("I couldn't read this as a PNG, JPEG, or WebP photo."),
         };
         let role = match role {
@@ -313,13 +312,14 @@ impl Cache {
             .with_extension(format!("{role}.{extension}"));
         let cache = self.clone();
         tokio::task::spawn_blocking(move || {
+            let url = image_input::prepare_url(&bytes, image_input::MAX_EDIT_BYTES)?;
             if let Err(error) = cache.write_private(&path, &bytes) {
                 eprintln!("Could not save the retouch {role} for audit: {error}");
             }
-            crate::forum::data_url(mime, &bytes)
+            Ok(url)
         })
         .await
-        .map_err(|_| "I couldn't prepare the photo for retouching.")
+        .map_err(|_| "I couldn't prepare the photo for retouching.")?
     }
 
     pub async fn record_outcome(&self, key: OriginalKey, request: u64, outcome: AuditOutcome) {
@@ -660,6 +660,14 @@ mod tests {
         }
     }
 
+    fn photo(format: ImageFormat) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbImage::new(2, 1)
+            .write_to(&mut Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes
+    }
+
     async fn exported_png(cache: &Cache) -> Vec<u8> {
         let archive = cache.load_zip(key()).await.unwrap().unwrap();
         let mut zip = zip::ZipArchive::new(Cursor::new(archive)).unwrap();
@@ -724,8 +732,8 @@ mod tests {
     async fn audit_inputs_keep_their_bytes_and_stay_out_of_the_zip() {
         let temp = TempCache::new();
         let cache = temp.cache();
-        let source = b"\xff\xd8\xff\xe0source";
-        let style = b"RIFF\x0c\0\0\0WEBPreference";
+        let source = photo(ImageFormat::Jpeg);
+        let style = photo(ImageFormat::WebP);
         for (role, bytes, mime, suffix) in [
             (
                 InputRole::Source,
@@ -820,11 +828,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_or_oversized_inputs_are_never_saved() {
+    async fn an_edit_at_the_openai_file_boundary_uses_a_smaller_copy_and_keeps_the_original() {
         let temp = TempCache::new();
-        let mut oversized = b"\x89PNG\r\n\x1a\n".to_vec();
-        oversized.resize(5 * 1024 * 1024 + 1, 0);
-        for bytes in [vec![], b"text".to_vec(), b"GIF89a".to_vec(), oversized] {
+        let mut source = Vec::new();
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([10, 20, 30, 128]))
+            .write_to(&mut Cursor::new(&mut source), ImageFormat::Png)
+            .unwrap();
+        source.resize(50_000_000, 0);
+        let url = temp
+            .cache()
+            .prepare_input(key(), InputRole::Reference, source)
+            .await
+            .unwrap();
+        let encoded = url.strip_prefix("data:image/png;base64,").unwrap();
+        let copy = crate::plot::base64_decode(encoded).unwrap();
+        assert!(copy.len() < 50_000_000);
+        let image = image::load_from_memory(&copy).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (8, 4));
+        assert_eq!(image.get_pixel(0, 0).0, [10, 20, 30, 128]);
+        assert_eq!(
+            fs::metadata(temp.0.join("1-2-3-4.reference.png"))
+                .unwrap()
+                .len(),
+            50_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_or_corrupt_inputs_are_never_saved() {
+        let temp = TempCache::new();
+        for bytes in [
+            vec![],
+            b"text".to_vec(),
+            photo(ImageFormat::Gif),
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+        ] {
             assert!(temp
                 .cache()
                 .prepare_input(key(), InputRole::Source, bytes)
@@ -906,11 +944,12 @@ mod tests {
         fs::write(&blocked, b"existing").unwrap();
         let png = b"original output".to_vec();
         let cache = Cache::new(blocked);
+        let source = photo(ImageFormat::Jpeg);
         let url = cache
-            .prepare_input(key(), InputRole::Source, b"\xff\xd8\xff".to_vec())
+            .prepare_input(key(), InputRole::Source, source.clone())
             .await
             .unwrap();
-        assert_eq!(url, "data:image/jpeg;base64,/9j/");
+        assert_eq!(url, crate::forum::data_url("image/jpeg", &source));
         let (caption, attachment, cached) =
             cache.prepare_photo(key(), png.clone(), 1024).await.unwrap();
         assert!(!cached);

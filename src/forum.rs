@@ -1,3 +1,4 @@
+use crate::image_input;
 use crate::storage::ChatMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -334,10 +335,9 @@ const MAX_FORUM_IMAGES: usize = 4;
 const MAX_FORUM_PDFS: usize = 2;
 const MAX_FORUM_TEXT_FILES: usize = 4;
 const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
-const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 pub(crate) const MAX_PDF_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 256 * 1024;
-const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_TEXT_ATTACHMENT_CHARS: usize = 8_000;
 const MAX_FILENAME_CHARS: usize = 80;
 const MAX_DESCRIPTION_CHARS: usize = 200;
@@ -389,32 +389,62 @@ pub struct FetchPlan {
     pub skipped: Vec<AttachmentSkip>,
 }
 
+impl FetchPlan {
+    pub fn image_byte_limit(&self) -> usize {
+        // Reserve 32 MB for the 12 MiB document budget (including base64),
+        // conversation, tool results and JSON. Split the rest between images.
+        let images = self
+            .fetch
+            .iter()
+            .filter(|a| classify_attachment(&a.filename, &a.content_type) == AttachmentClass::Image)
+            .count();
+        (image_input::VISION_REQUEST_BYTES - 32_000_000) / images.max(1) / 4 * 3
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DownloadResult {
     pub id: u64,
-    bytes: Option<Vec<u8>>,
-    error: Option<&'static str>,
+    data: Result<Download, &'static str>,
+}
+
+#[derive(Clone, Debug)]
+enum Download {
+    Bytes(Vec<u8>),
+    ImageUrl(String),
 }
 
 impl DownloadResult {
     pub fn into_bytes(self) -> Option<Vec<u8>> {
-        self.bytes
+        match self.data {
+            Ok(Download::Bytes(bytes)) => Some(bytes),
+            _ => None,
+        }
     }
 
     pub fn bytes(id: u64, bytes: Vec<u8>) -> Self {
         Self {
             id,
-            bytes: Some(bytes),
-            error: None,
+            data: Ok(Download::Bytes(bytes)),
         }
     }
 
     pub fn failed(id: u64, error: &'static str) -> Self {
         Self {
             id,
-            bytes: None,
-            error: Some(error),
+            data: Err(error),
         }
+    }
+
+    pub async fn prepare_image(self, max_bytes: usize) -> Self {
+        let Ok(Download::Bytes(bytes)) = self.data else {
+            return self;
+        };
+        let data = tokio::task::spawn_blocking(move || image_input::prepare_url(&bytes, max_bytes))
+            .await
+            .unwrap_or(Err("could not prepare the image"))
+            .map(Download::ImageUrl);
+        Self { id: self.id, data }
     }
 }
 
@@ -643,7 +673,7 @@ pub fn classify_attachment(filename: &str, content_type: &str) -> AttachmentClas
 
 pub fn attachment_byte_limit(class: AttachmentClass) -> Option<u64> {
     match class {
-        AttachmentClass::Image => Some(MAX_IMAGE_BYTES),
+        AttachmentClass::Image => Some(image_input::MAX_DOWNLOAD_BYTES),
         AttachmentClass::Pdf => Some(MAX_PDF_BYTES),
         AttachmentClass::Text => Some(MAX_TEXT_BYTES),
         AttachmentClass::Other => None,
@@ -899,7 +929,7 @@ pub fn plan_attachment_fetches(
     let mut images = 0;
     let mut pdfs = 0;
     let mut texts = 0;
-    let mut total = 0_u64;
+    let mut document_bytes = 0_u64;
     let mut seen = BTreeSet::new();
     for attachment in candidates {
         if !seen.insert(attachment.id) {
@@ -940,7 +970,12 @@ pub fn plan_attachment_fetches(
             AttachmentClass::Text => (&mut texts, MAX_FORUM_TEXT_FILES),
             AttachmentClass::Other => continue,
         };
-        if *count >= max || total.saturating_add(attachment.size) > MAX_TOTAL_ATTACHMENT_BYTES {
+        let document_size = if class == AttachmentClass::Image {
+            0
+        } else {
+            attachment.size
+        };
+        if *count >= max || document_bytes + document_size > MAX_DOCUMENT_BYTES {
             plan.skipped.push(AttachmentSkip {
                 id: attachment.id,
                 reason: "not included in this request",
@@ -948,32 +983,18 @@ pub fn plan_attachment_fetches(
             continue;
         }
         *count += 1;
-        total += attachment.size;
+        document_bytes += document_size;
         plan.fetch.push(attachment);
     }
     plan
 }
 
-fn image_media_type(filename: &str, content_type: &str) -> String {
-    let extension = extension(filename).to_ascii_lowercase();
-    let media = normalize_media(content_type);
-    match media.as_str() {
-        "image/png" => "image/png".to_owned(),
-        "image/gif" => "image/gif".to_owned(),
-        "image/webp" => "image/webp".to_owned(),
-        "image/jpeg" | "image/jpg" => "image/jpeg".to_owned(),
-        _ => match extension.as_str() {
-            "png" => "image/png".to_owned(),
-            "gif" => "image/gif".to_owned(),
-            "webp" => "image/webp".to_owned(),
-            _ => "image/jpeg".to_owned(),
-        },
-    }
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn data_url(media_type: &str, bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(13 + media_type.len() + bytes.len().div_ceil(3) * 4);
+    out.push_str("data:");
+    out.push_str(media_type);
+    out.push_str(";base64,");
     let mut index = 0;
     while index + 3 <= bytes.len() {
         let block = (u32::from(bytes[index]) << 16)
@@ -1001,10 +1022,6 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn data_url(media_type: &str, bytes: &[u8]) -> String {
-    format!("data:{media_type};base64,{}", base64_encode(bytes))
-}
-
 fn clip_text_file(bytes: &[u8]) -> Result<String, &'static str> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|_| "is not valid UTF-8 text")?;
@@ -1030,7 +1047,7 @@ pub fn model_content(
     transcript: &str,
     attachments: &[ForumAttachment],
     skipped: &[AttachmentSkip],
-    downloads: &[DownloadResult],
+    downloads: &mut [DownloadResult],
 ) -> Value {
     let mut text = transcript.to_owned();
     let mut file_text = String::new();
@@ -1041,16 +1058,13 @@ pub fn model_content(
             unread.push(format!("{} ({})", attachment.filename, skip.reason));
             continue;
         }
-        let Some(download) = downloads.iter().find(|item| item.id == attachment.id) else {
+        let Some(download) = downloads.iter_mut().find(|item| item.id == attachment.id) else {
             continue;
         };
-        if let Some(error) = download.error {
-            unread.push(format!("{} ({error})", attachment.filename));
-            continue;
-        }
-        let bytes = download.bytes.as_deref().unwrap_or(&[]);
-        match classify_attachment(&attachment.filename, &attachment.content_type) {
-            AttachmentClass::Text => match clip_text_file(bytes) {
+        let class = classify_attachment(&attachment.filename, &attachment.content_type);
+        match (class, &mut download.data) {
+            (_, Err(error)) => unread.push(format!("{} ({error})", attachment.filename)),
+            (AttachmentClass::Text, Ok(Download::Bytes(bytes))) => match clip_text_file(bytes) {
                 Ok(body) => {
                     file_text.push('[');
                     file_text.push_str(&attachment.filename);
@@ -1060,18 +1074,21 @@ pub fn model_content(
                 }
                 Err(reason) => unread.push(format!("{} ({reason})", attachment.filename)),
             },
-            AttachmentClass::Image => parts.push(json!({
-                "type": "image_url",
-                "image_url": {"url": data_url(&image_media_type(&attachment.filename, &attachment.content_type), bytes)}
-            })),
-            AttachmentClass::Pdf => parts.push(json!({
+            (AttachmentClass::Image, Ok(Download::ImageUrl(url))) if !url.is_empty() => {
+                // Each attachment is fetched once. Move the large data URL into
+                // its message instead of duplicating it throughout the turn.
+                let mut part = json!({"type":"image_url","image_url":{}});
+                part["image_url"]["url"] = Value::String(std::mem::take(url));
+                parts.push(part);
+            }
+            (AttachmentClass::Pdf, Ok(Download::Bytes(bytes))) => parts.push(json!({
                 "type": "file",
                 "file": {
                     "filename": attachment.filename,
                     "file_data": data_url("application/pdf", bytes)
                 }
             })),
-            AttachmentClass::Other => {}
+            _ => {}
         }
     }
     if !file_text.is_empty() {
@@ -1094,15 +1111,19 @@ pub fn model_content(
 pub fn history_payloads(
     history: &[ForumContextTurn],
     plan: &FetchPlan,
-    downloads: &[DownloadResult],
+    downloads: &mut [DownloadResult],
 ) -> Vec<Value> {
     history
         .iter()
         .map(|turn| {
-            json!({
-                "role": turn.message.role,
-                "content": model_content(&turn.message.content, &turn.attachments, &plan.skipped, downloads)
-            })
+            let mut message = json!({"role":turn.message.role});
+            message["content"] = model_content(
+                &turn.message.content,
+                &turn.attachments,
+                &plan.skipped,
+                downloads,
+            );
+            message
         })
         .collect()
 }
@@ -1574,15 +1595,44 @@ mod tests {
     }
 
     #[test]
+    fn forum_fetches_large_images_without_using_up_the_document_budget() {
+        let current = vec![
+            attached(1, "image.png", "image/png", 5 * 1024 * 1024 + 1),
+            attached(2, "reference.jpg", "image/jpeg", 55_000_000),
+            attached(3, "notes.pdf", "application/pdf", 8 * 1024 * 1024),
+            attached(4, "other.pdf", "application/pdf", 5 * 1024 * 1024),
+        ];
+        let plan = plan_attachment_fetches(&[], &current);
+        assert_eq!(plan.fetch, current[..3]);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].id, 4);
+    }
+
+    #[test]
+    fn image_budget_includes_base64_and_leaves_space_for_documents_and_the_prompt() {
+        let attachments = (1..=4)
+            .map(|id| attached(id, "photo.png", "image/png", 500_000_000))
+            .collect::<Vec<_>>();
+        for count in 1..=4 {
+            let plan = plan_attachment_fetches(&[], &attachments[..count]);
+            assert_eq!(plan.fetch.len(), count);
+            let per_image = plan.image_byte_limit();
+            assert!(per_image >= 50_000_000);
+            let encoded = per_image.div_ceil(3) * 4 * count;
+            assert!(encoded + 12 * 1024 * 1024 / 3 * 4 + 1_000_000 <= 512_000_000);
+        }
+    }
+
+    #[test]
     fn fetch_plan_prefers_the_newest_media_inside_the_caps() {
-        let older = attached(1, "old.png", "image/png", MAX_IMAGE_BYTES);
+        let older = attached(1, "old.png", "image/png", 20_000_000);
         let middle_text = attached(2, "notes.txt", "text/plain", 100);
         let mut history_message = item(10, 1, false, None, "earlier");
         history_message.attachments = vec![older.clone(), middle_text.clone()];
         let history = vec![context_turn(&history_message, 99)];
         let current = vec![
-            attached(3, "one.png", "image/png", MAX_IMAGE_BYTES),
-            attached(4, "two.png", "image/png", MAX_IMAGE_BYTES),
+            attached(3, "one.png", "image/png", 20_000_000),
+            attached(4, "two.png", "image/png", 20_000_000),
             attached(5, "three.png", "image/png", 100),
             attached(9, "four.png", "image/png", 100),
             attached(10, "five.png", "image/png", 100),
@@ -1623,6 +1673,38 @@ mod tests {
             .any(|skip| skip.id == 8 && skip.reason == "could not be downloaded"));
     }
 
+    #[tokio::test]
+    async fn forum_vision_uses_the_converted_format_and_keeps_unread_images_out() {
+        let photos = [
+            attached(1, "source.png", "image/png", 30_000),
+            attached(2, "broken.jpg", "image/jpeg", 3),
+        ];
+        let mut original = Vec::new();
+        image::RgbImage::new(30, 20)
+            .write_to(&mut io::Cursor::new(&mut original), image::ImageFormat::Png)
+            .unwrap();
+        original.resize(30_000, 0);
+        let mut downloads = [
+            DownloadResult::bytes(1, original)
+                .prepare_image(2_000)
+                .await,
+            DownloadResult::bytes(2, b"bad".to_vec())
+                .prepare_image(2_000)
+                .await,
+        ];
+        let content = model_content("Ada: look", &photos, &[], &mut downloads);
+        let parts = content.as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0]["text"].as_str().unwrap().contains("broken.jpg"));
+        let url = parts[1]["image_url"]["url"].as_str().unwrap();
+        let bytes =
+            crate::plot::base64_decode(url.strip_prefix("data:image/jpeg;base64,").unwrap())
+                .unwrap();
+        assert!(bytes.len() <= 2_000);
+        let copy = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((copy.width(), copy.height()), (30, 20));
+    }
+
     #[test]
     fn model_content_sends_text_images_and_pdfs_without_cdn_urls() {
         let image = attached(1, "cat.png", "image/png", 4);
@@ -1635,12 +1717,15 @@ mod tests {
             id: zip.id,
             reason: "unsupported type",
         }];
-        let downloads = vec![
-            DownloadResult::bytes(1, b"img!".to_vec()),
+        let mut downloads = vec![
+            DownloadResult {
+                id: 1,
+                data: Ok(Download::ImageUrl("data:image/png;base64,aW1nIQ==".into())),
+            },
             DownloadResult::bytes(2, b"hello\x01 file".to_vec()),
             DownloadResult::bytes(3, b"%PDF".to_vec()),
         ];
-        let content = model_content(&transcript, &attachments, &skipped, &downloads);
+        let content = model_content(&transcript, &attachments, &skipped, &mut downloads);
         let parts = content.as_array().unwrap();
         assert_eq!(parts[0]["type"], "text");
         let text_part = parts[0]["text"].as_str().unwrap();
@@ -1654,23 +1739,26 @@ mod tests {
         assert_eq!(parts[1]["type"], "image_url");
         assert_eq!(
             parts[1]["image_url"]["url"],
-            format!("data:image/png;base64,{}", base64_encode(b"img!"))
+            "data:image/png;base64,aW1nIQ=="
         );
         assert_eq!(parts[2]["type"], "file");
         assert_eq!(parts[2]["file"]["filename"], "brief.pdf");
         assert_eq!(
             parts[2]["file"]["file_data"],
-            format!("data:application/pdf;base64,{}", base64_encode(b"%PDF"))
+            "data:application/pdf;base64,JVBERg=="
         );
         assert!(!content.to_string().contains("cdn.discordapp.com"));
     }
 
     #[test]
     fn plain_text_model_content_stays_a_string() {
-        let content = model_content("Ada: hello", &[], &[], &[]);
+        let content = model_content("Ada: hello", &[], &[], &mut []);
         assert_eq!(content, Value::String("Ada: hello".into()));
-        assert_eq!(base64_encode(b"hi"), "aGk=");
-        assert_eq!(base64_encode(&[0x41]), "QQ==");
+        assert_eq!(data_url("text/plain", b"hi"), "data:text/plain;base64,aGk=");
+        assert_eq!(
+            data_url("text/plain", &[0x41]),
+            "data:text/plain;base64,QQ=="
+        );
         assert_eq!(clean_title("", "cat.png brief.pdf"), "cat.png brief.pdf");
     }
 
@@ -1771,7 +1859,7 @@ mod tests {
             ("a.webp", ""),
             ("a.jpg", ""),
         ] {
-            assert!(image_media_type(filename, media).starts_with("image/"));
+            assert_eq!(classify_attachment(filename, media), AttachmentClass::Image);
         }
     }
 
@@ -1800,20 +1888,23 @@ mod tests {
         assert_eq!(attachment_names(&named), "a.txt b.txt");
         let text = sample_attachment(1, "notes.txt", "text/plain", 8);
         let image = sample_attachment(2, "cat.jpg", "image/jpeg", 3);
-        let downloads = vec![
+        let mut downloads = vec![
             DownloadResult::bytes(1, b"\xef\xbb\xbfhello\x01there".to_vec()),
-            DownloadResult::bytes(2, b"img".to_vec()),
+            DownloadResult {
+                id: 2,
+                data: Ok(Download::ImageUrl("data:image/jpeg;base64,aW1n".into())),
+            },
             DownloadResult::bytes(3, b"\x01".to_vec()),
         ];
         let empty = sample_attachment(3, "blank.txt", "text/plain", 1);
-        let content = model_content("Ada: look", &[text, image, empty], &[], &downloads);
+        let content = model_content("Ada: look", &[text, image, empty], &[], &mut downloads);
         let rendered = content.to_string();
         assert!(rendered.contains("hellothere") || rendered.contains("hello"));
         assert!(rendered.contains("image/jpeg"));
         assert!(rendered.contains("blank.txt"));
         let long = sample_attachment(4, "long.txt", "text/plain", 20);
         let long_download = DownloadResult::bytes(4, vec![b'a'; MAX_TEXT_ATTACHMENT_CHARS + 5]);
-        let clipped = model_content("Ada:", &[long], &[], &[long_download]);
+        let clipped = model_content("Ada:", &[long], &[], &mut [long_download]);
         assert!(clipped.to_string().contains(&"a".repeat(100)));
         let history = history_payloads(
             &[ForumContextTurn {
@@ -1824,7 +1915,7 @@ mod tests {
                 fetch: vec![],
                 skipped: vec![],
             },
-            &[],
+            &mut [],
         );
         assert_eq!(history[0]["role"], "user");
         assert!(parse_model_tags("demo", Some(" , ")).is_err());

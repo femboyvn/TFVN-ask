@@ -34,6 +34,8 @@ If `FORUM_TYPE_CHANNEL` is set, startup resolves the channel, requires `ChannelT
 | `src/main.rs` | Config, prompts, Discord handler, chat and report orchestration, message splitting |
 | `src/turns.rs` | Conversation ordering, cooldowns and coordination of member-wide memory changes |
 | `src/forum.rs` | Forum tags, eligibility, audience detection, shared thread context, titles and persistent pauses |
+| `src/compaction.rs` | Bounded forum summaries, Discord history pagination and source verification |
+| `src/mcp/summaries.rs` | Private summary cache, contributor checks and invalidation |
 | `src/image_input.rs` | Image validation, OpenAI input limits, and local conversion of oversized attachments |
 | `src/image_generation.rs` | Confirmation, photo analysis, image generation and editing |
 | `src/retouch_zip.rs` | Original input audit, retouch previews and ZIP downloads |
@@ -208,7 +210,9 @@ Both files are pretty-printed JSON objects with a trailing newline. A missing fi
 
 Each history is an array of alternating `user` and `assistant` messages with non-empty content. Odd lengths and role mismatches drop that history. On load, only the newest 10 messages in each array are kept. The quiz journal keeps the active attempt and rendered replies indexed by Discord message ID. Attempts started while memory was off stay in the child process's RAM, even if the member re-enables memory during the attempt.
 
-`MEMORY_STORE_PATH` defaults to `.knownsphere_memories.json`. Keys are `{guild}:{user}` of decimal snowflakes. Each value is `{enabled, preferences}`. Missing `preferences` is allowed so an older `{enabled:false}` file still opts the member out. Absence of a row means memory is on.
+`MEMORY_STORE_PATH` defaults to `.knownsphere_memories.json`. Keys are `{guild}:{user}` of decimal snowflakes. Each value has `enabled`, `preferences` and an optional `summary_after_ms`. Missing `preferences` is allowed so an older `{enabled:false}` file still opts the member out. Absence of a row means memory is on. Forgetting or changing opt-out records a cutoff so later forum backfill skips requests at or before that time and their bot replies.
+
+The MCP child owns `.knownsphere_forum_summaries.json`. Its private `knowsphere/forum_summary` requests run in order with member memory operations. The store keys each thread by ID and checks the guild, forum and activation time. Each summary has a pagination cursor and source IDs, contributor IDs, request IDs and fingerprints. The child checks eligibility before summarization and again on commit. Erasure invalidates all summaries containing the contributor in that guild. Source changes invalidate outstanding writes.
 
 ### Preference limits
 
@@ -295,7 +299,8 @@ Operator steps live in `docs/forum-chat.md`. Runtime behavior:
 - A forum answer requires text, attachments, or both. KnownSphere downloads attachments from the Discord CDN. Each request includes up to 4 images, 2 PDFs and 4 text files, preferring newer messages. The 12 MiB document budget covers PDFs up to 8 MiB each and text files up to 256 KiB each. Text is clipped to 8,000 characters and labeled untrusted data. Unsupported files are named in the transcript. Plain text stays a string content field.
 - Forum images use a separate budget based on [OpenAI's vision input requirements](https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements). Of the 512 MB request limit, KnownSphere reserves 32 MB for documents, text, tools and JSON. It splits the rest among the selected images, accounting for base64 expansion. PNG, JPEG and WebP use `image_url` data URLs. GIFs use the first frame as a still PNG. PDFs use `file` parts. Discord CDN URLs stay out of the request. Other providers may have smaller limits.
 - The memory router sees only the member's typed text. An attachment-only message does not run the router. File bytes are not a memory request.
-- Context is the starter plus recent messages: at most 20 chat messages and 16,000 characters. Text-file bodies count toward that character cap; image and PDF bytes do not. The starter stays even when the cap trims the middle. Messages with only an attachment stay in context. Bot messages sort after the message they reference. Messages from other bots are dropped. Operational replies stay out of context and do not count as answers. These include cooldown, permission and upload errors, model selection notices and failed commands. See `forum::is_operational_reply` for the full list.
+- History includes the starter, an optional summary and recent messages within 20 messages and 16,000 characters. The current request is separate. Text-file bodies count toward the character cap. Image and PDF bytes have separate budgets. Messages with only an attachment stay eligible. Bot replies follow their questions. Other bots and operational replies are excluded by `forum::visible_to_context`.
+- When history fills, chat and plan continuations keep about ten recent messages and merge older text into an untrusted summary of up to 2,000 characters. The selected pair makes at most one tool-free summary call per turn with a ten-second timeout. Older pages are processed over later replies. Retries cannot advance coverage. After reconnect or restart, the bot verifies covered sources before reuse. Summary failures fall back to the starter and bounded recent history.
 - An opening post with no text is titled from its attachment names, without a model call.
 - The channel cache remembers eligibility for up to 2048 channel ids, then clears. On a cache miss, a persisted pause in the configured forum establishes eligibility even when Discord is unavailable.
 - After the first answer, when the opening message has text, the default model writes a title (80 characters, one line, surrounding quotes and a leading `Title:` removed). The thread id is recorded so later messages do not rename it. Title failure is logged and does not fail the answer.

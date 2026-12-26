@@ -66,9 +66,19 @@ The 🔄 reaction replays the recorded quiz reply. **Change model** on a quiz re
 
 Posts follow the forum channel's age-restricted setting. An age-restricted forum allows adult replies in every post. A forum that is not age-restricted keeps adult conversation closed. Sexual content about minors is refused in both.
 
+## Long conversations
+
+KnownSphere automatically condenses older discussion when shared history would exceed 20 messages or 16,000 characters. It keeps the opening post, a summary of up to 2,000 characters and about ten recent messages in their original wording when space permits. It adds new messages until history fills up again. Your latest request stays separate. No summary is posted and no Discord messages are modified. Start a new post for a fresh conversation.
+
+The thread's selected model makes at most one extra call per reply to summarize earlier goals, decisions, corrections and open questions. It receives text and attachment labels only. Long posts can take several replies to catch up as the bot reads older messages in pages of 100. If a summary fails or the model takes longer than ten seconds, the bot answers with its usual limited history. A pause stops compaction. Visible discussion during the pause can be included after the bot is invited back.
+
+The bot saves summaries and source metadata in `.knownsphere_forum_summaries.json` in its working directory (under `/data` in Docker). Restrict access to this file like the other bot stores. The bot checks saved sources against Discord after restarting or reconnecting. Editing or deleting a summarized message invalidates the summary.
+
+Turning memory off or asking the bot to forget everything clears affected summaries in the server. The bot can rebuild them from other members' exchanges. Your erased messages, messages from while memory was off and direct bot replies to those messages are excluded from saved summaries. Visible messages can still appear in live context. On first rollout, older visible messages from members with memory enabled are eligible because earlier versions kept no record of past erasure dates.
+
 ## Attachments and retouching
 
-When preparing an answer, the bot reads the opening post and recent visible messages, including attachments. Shared context is limited to 20 messages and 16,000 characters. Edits and deletions in Discord affect later answers. To start a fresh conversation, create another post.
+When preparing an answer, the bot reads attachments on the opening post and recent messages kept in context. Reattach an older file if you need its contents again.
 
 - Attach up to four images for the selected chat model. KnownSphere accepts PNG, JPEG, WebP and the first frame of a GIF. It automatically prepares smaller copies as needed to fit [OpenAI's vision limits](https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements), including the 512 MB request limit. Other chat providers may have smaller limits.
 - Documents have a separate 12 MiB budget. The bot includes up to two PDFs of 8 MiB each and four text files of 256 KiB each. It clips each text file to 8,000 characters. Newer attachments take priority. Other file types are named only.

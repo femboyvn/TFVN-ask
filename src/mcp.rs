@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 
 mod documents;
 mod markitdown;
+pub(crate) mod summaries;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_CONCURRENT_SKILLS: usize = 4;
@@ -112,16 +113,22 @@ pub fn tools_list() -> Vec<Value> {
 pub struct MemoryServer {
     conversations: ConversationStore,
     memories: MemoryStore,
+    summaries: summaries::Store,
     documents: Arc<rag::Store>,
 }
 
 impl MemoryServer {
     pub fn new(conversation_path: PathBuf, memory_path: PathBuf) -> Self {
         #[cfg(test)]
+        let summary_path = conversation_path.with_extension("summaries.json");
+        #[cfg(not(test))]
+        let summary_path = PathBuf::from(".knownsphere_forum_summaries.json");
+        #[cfg(test)]
         let documents = rag::Store::new(conversation_path.with_extension("rag"));
         #[cfg(not(test))]
         let documents = rag::Store::default();
         Self {
+            summaries: summaries::Store::load(summary_path),
             conversations: ConversationStore::load(conversation_path),
             memories: MemoryStore::load(memory_path),
             documents: Arc::new(documents),
@@ -251,6 +258,7 @@ impl MemoryServer {
                 self.memories
                     .forget(&member_key)
                     .map_err(|e| e.to_string())?;
+                self.summaries.erase_member(guild, user)?;
                 Ok(json!({"forgotten":true,"enabled":self.memories.is_enabled(&member_key)}))
             }
             "memory_off" => {
@@ -260,6 +268,7 @@ impl MemoryServer {
                 self.memories
                     .set_enabled(&member_key, false)
                     .map_err(|e| e.to_string())?;
+                self.summaries.erase_member(guild, user)?;
                 Ok(json!({"enabled":false,"erased":true}))
             }
             "memory_on" => {
@@ -321,6 +330,14 @@ fn dispatch_rpc(
         }
         "ping" => json!({}),
         "tools/list" if initialized => json!({"tools":tools_list()}),
+        summaries::METHOD if initialized => {
+            // Order eligibility checks and commits with member erasure, outside the model catalog.
+            tool_result(
+                server
+                    .summaries
+                    .handle(&server.memories, request["params"].clone()),
+            )
+        }
         "tools/call" | documents::METHOD if initialized => {
             let params = &request["params"];
             let name = params["name"].as_str().unwrap_or("");
@@ -1880,6 +1897,78 @@ mod tests {
         let _ = std::fs::remove_file(&conversation_path);
         let _ = std::fs::remove_file(&memory_path);
         (conversation_path, memory_path)
+    }
+
+    #[tokio::test]
+    async fn forum_summary_is_private_and_erasure_rejects_late_writes_across_threads() {
+        let (history, memory) = temp_pair("forum-summary");
+        let path = history.with_extension("summaries.json");
+        let _ = std::fs::remove_file(&path);
+        let open = || MemoryMcp::connect_for_test(history.clone(), memory.clone());
+        let client = open().await.unwrap();
+        let method = "knowsphere/forum_summary";
+        let scope = |thread| json!({"guild":1,"forum":2,"activation":100,"thread":thread});
+        let read = |thread| json!({"read":scope(thread)});
+        let save = |thread, revision: Value| {
+            json!({"save":{
+                "scope":scope(thread),"revision":revision,
+                "summary":{"text":"The team chose green.","sources":{
+                    "30":{"member":7,"request":30,"fingerprint":111},
+                    "31":{"member":7,"request":30,"fingerprint":112}
+                }}
+            }})
+        };
+        assert!(client.call_chat_tool(method, read(3)).await.is_err());
+        assert!(client
+            .model_tools()
+            .iter()
+            .all(|t| t["function"]["name"] != method));
+        let pending = MemoryMcp::rpc(&client.calls, method, read(4))
+            .await
+            .unwrap();
+        let first = MemoryMcp::rpc(&client.calls, method, read(3))
+            .await
+            .unwrap();
+        assert!(first["summary"].is_null());
+        MemoryMcp::rpc(&client.calls, method, save(3, first["revision"].clone()))
+            .await
+            .unwrap();
+        drop(client);
+        let client = open().await.unwrap();
+        let cached = MemoryMcp::rpc(&client.calls, method, read(3))
+            .await
+            .unwrap();
+        assert_eq!(cached["summary"]["text"], "The team chose green.");
+        assert_eq!(cached["verified"], false);
+        let mut other = read(3);
+        other["read"]["activation"] = json!(200);
+        assert!(MemoryMcp::rpc(&client.calls, method, other).await.unwrap()["summary"].is_null());
+        client
+            .call("memory_forget", json!({}), 1, 7, None)
+            .await
+            .unwrap();
+        assert!(MemoryMcp::rpc(&client.calls, method, read(3))
+            .await
+            .unwrap()["summary"]
+            .is_null());
+        let late = MemoryMcp::rpc(&client.calls, method, read(4))
+            .await
+            .unwrap();
+        assert_eq!(late["revision"], pending["revision"]);
+        assert!(
+            MemoryMcp::rpc(&client.calls, method, save(4, late["revision"].clone()))
+                .await
+                .is_err()
+        );
+        assert!(
+            MemoryMcp::rpc(&open().await.unwrap().calls, method, read(3))
+                .await
+                .unwrap()["summary"]
+                .is_null()
+        );
+        for file in [memory, history, path] {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     #[test]

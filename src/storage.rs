@@ -402,6 +402,8 @@ fn update_list(items: &mut Vec<String>, value: &str, remove: bool) {
 struct MemoryEntry {
     enabled: bool,
     preferences: Preferences,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_after_ms: Option<u64>,
 }
 
 pub struct MemoryStore {
@@ -424,6 +426,17 @@ impl MemoryStore {
 
     pub fn is_enabled(&self, key: &str) -> bool {
         self.entries.get(key).is_none_or(|entry| entry.enabled)
+    }
+
+    pub fn allows_summary(&self, guild: u64, user: u64, request: u64) -> bool {
+        self.entries
+            .get(&format!("{guild}:{user}"))
+            .is_none_or(|entry| {
+                entry.enabled
+                    && entry
+                        .summary_after_ms
+                        .is_none_or(|after| crate::forum::snowflake_time_ms(request) > after)
+            })
     }
 
     pub fn preferences(&self, key: &str) -> Preferences {
@@ -449,11 +462,16 @@ impl MemoryStore {
         {
             return Ok(());
         }
+        let summary_after_ms = self
+            .entries
+            .get(key)
+            .and_then(|entry| entry.summary_after_ms);
         let previous = self.entries.insert(
             key.to_owned(),
             MemoryEntry {
                 enabled: true,
                 preferences,
+                summary_after_ms,
             },
         );
         if let Err(error) = save_json(&self.path, &self.entries) {
@@ -466,37 +484,30 @@ impl MemoryStore {
     }
 
     pub fn forget(&mut self, key: &str) -> io::Result<()> {
-        if self.is_enabled(key) {
-            self.entries.remove(key);
-        } else {
-            self.entries.insert(
-                key.to_owned(),
-                MemoryEntry {
-                    enabled: false,
-                    preferences: Preferences::default(),
-                },
-            );
-        }
-        save_json(&self.path, &self.entries)
+        self.erase(key, self.is_enabled(key))
     }
 
     pub fn set_enabled(&mut self, key: &str, enabled: bool) -> io::Result<()> {
-        if enabled {
-            if let Some(entry) = self.entries.get_mut(key) {
-                entry.enabled = true;
-                if entry.preferences.is_empty() {
-                    self.entries.remove(key);
-                }
-            }
-        } else {
-            self.entries.insert(
-                key.to_owned(),
-                MemoryEntry {
-                    enabled: false,
-                    preferences: Preferences::default(),
-                },
-            );
+        if enabled && self.is_enabled(key) {
+            return Ok(());
         }
+        self.erase(key, enabled)
+    }
+
+    fn erase(&mut self, key: &str, enabled: bool) -> io::Result<()> {
+        // Discord retains old messages. Re-enabling must also exclude the time spent opted out.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_millis() as u64;
+        self.entries.insert(
+            key.to_owned(),
+            MemoryEntry {
+                enabled,
+                preferences: Preferences::default(),
+                summary_after_ms: Some(now),
+            },
+        );
         save_json(&self.path, &self.entries)
     }
 }
@@ -514,6 +525,7 @@ fn memory_entry(key: &str, value: &Value) -> Option<MemoryEntry> {
     Some(MemoryEntry {
         enabled,
         preferences,
+        summary_after_ms: value.get("summary_after_ms").and_then(Value::as_u64),
     })
 }
 
@@ -894,6 +906,32 @@ mod tests {
         fs::remove_file(file).unwrap();
         assert!(result.is_err());
         assert_eq!(store.preferences("1:2").skills, ["Rust"]);
+    }
+
+    #[test]
+    fn forum_backfill_cannot_restore_erased_or_opted_out_exchanges() {
+        let file = path("forum-backfill.json");
+        let mut memory = MemoryStore::load(file.clone());
+        assert!(memory.allows_summary(1, 2, 10));
+        memory.forget("1:2").unwrap();
+        assert!(!memory.allows_summary(1, 2, 10));
+        assert!(memory.allows_summary(2, 2, 10));
+        assert!(memory.allows_summary(1, 3, 10));
+        memory.set_enabled("1:2", false).unwrap();
+        assert!(!memory.allows_summary(1, 2, u64::MAX));
+        memory.set_enabled("1:2", true).unwrap();
+        memory
+            .apply(
+                "1:2",
+                &parse_memory_changes(
+                    r#"{"changes":[{"field":"nickname","action":"set","value":"River"}]}"#,
+                ),
+            )
+            .unwrap();
+        let reopened = MemoryStore::load(file.clone());
+        assert!(!reopened.allows_summary(1, 2, 11));
+        assert!(reopened.allows_summary(1, 2, u64::MAX));
+        fs::remove_file(file).unwrap();
     }
 
     #[test]

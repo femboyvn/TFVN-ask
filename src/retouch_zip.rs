@@ -128,13 +128,6 @@ enum Destination<'a> {
     Private(&'a ComponentInteraction),
 }
 
-fn is_size_rejection(error: &serenity::Error) -> bool {
-    matches!(error,
-        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response))
-            if response.status_code == reqwest::StatusCode::PAYLOAD_TOO_LARGE || response.error.code == 40005
-    )
-}
-
 impl Destination<'_> {
     async fn send(
         self,
@@ -187,7 +180,7 @@ impl Destination<'_> {
                 .await;
             // A timeout may have delivered the file already. Only retry a definite size rejection.
             match (backup, result) {
-                (Some(bytes), Err(error)) if is_size_rejection(&error) => bytes,
+                (Some(bytes), Err(error)) if crate::is_size_rejection(&error) => bytes,
                 (_, result) => return result,
             }
         } else {

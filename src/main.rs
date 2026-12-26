@@ -567,6 +567,70 @@ struct ChatToolRound {
 }
 
 impl Config {
+    fn greeting(&self) -> String {
+        let prefix = &self.command_prefix;
+        format!("Hewwo~ What would you like to ask? Try `{prefix} ask What's the weather in Da Nang?` or `{prefix} help`.")
+    }
+
+    fn model_wake_hint(&self) -> String {
+        let label = self.endpoints.default_label();
+        // The first comma ends a model directive, even inside a model ID.
+        if label.contains(',') {
+            return "Use **Change model** under an answer to pick a model.".into();
+        }
+        format!("Try `Using {label} model, explain tides`.")
+    }
+
+    fn help_text(&self, images_enabled: bool) -> String {
+        let prefix = &self.command_prefix;
+        let wake = match self.wake_names.first() {
+            Some(first) => format!(
+                "\nYou can start with {}. Try `Ê {first}, nội quy server mình là gì?`",
+                self.wake_names.join(" or ")
+            ),
+            None => "\nWake names are disabled.".into(),
+        };
+        let forum = if self.forum_channel.is_some() {
+            "\nIn my forum, start a post with `/plan`. Prefix commands work outside those threads."
+        } else {
+            ""
+        };
+        let images = if images_enabled {
+            "\nConfirm images or retouches within 5 minutes. For 24 hours, use **Export ZIP** for a private retouch download or reply `export zip` to share it here."
+        } else {
+            ""
+        };
+        let model = self.model_wake_hint();
+        format!(
+            "Hewwo~ I'm **KnownSphere**! Mention me, reply to me, or try `{prefix} ask What's the weather in Da Nang?`{wake}
+
+**Chat**
+`{prefix} <message>` for quick chat · `{prefix} help` for this guide
+`{prefix} new` clears your history, quiz and model choice here. Saved preferences stay.
+React with 🔄 to retry once per answer. **Change model** opens a private menu. {model}
+
+**Tasks**
+Ask for a quiz, reminder, web search, chart or Markdown export.
+Mention me with `/plan learn Rust`. Reply to the finished plan for revisions.{forum}{images}
+
+**Memory**
+Try `{prefix} ask Call me River`. Ask what I remember or remove one detail. Turning memory off or asking me to forget everything clears your saved details and history across this server.
+
+**Reports**
+I use your requests among the last 100 messages here.
+`{prefix} summarize [1-100]` · Summary (default 10)
+`{prefix} actions [1-100]` · Tasks (default 30)
+`{prefix} decisions [1-100]` · Decisions and open questions (default 30)
+
+**Server library**
+`Data Leviathan, how do I join?` · `data-leviathan list` for sources
+Admins publish files server-wide with `{prefix} rag add`. See `data-leviathan help`.
+`{prefix} rag list` · `{prefix} rag status` · `{prefix} rag reindex` · `{prefix} rag remove <filename>`
+
+Explicit adult chat requires an age-restricted channel. Minors are always off limits."
+        )
+    }
+
     fn load() -> Result<Self, String> {
         let _ = dotenvy::dotenv();
         let discord_token = env::var("DISCORD_TOKEN").unwrap_or_default();
@@ -1827,6 +1891,33 @@ impl State {
         forum::clean_title(&proposed, question)
     }
 
+    async fn reset_conversation(&self, turn: &Turn, arguments: &str, repeat: bool) -> String {
+        if repeat || !arguments.is_empty() {
+            let prefix = &self.config.command_prefix;
+            return format!("I kept your chat. Send `{prefix} new` on its own to reset it, or use `{prefix} ask <message>` to chat.");
+        }
+        let chat = turn.chat;
+        if let Err(error) = self
+            .memory_mcp
+            .call(
+                "conversation_reset",
+                json!({}),
+                chat.guild,
+                chat.user,
+                Some(chat.channel),
+            )
+            .await
+        {
+            eprintln!("Could not reset conversation through MCP: {error}");
+            return "I couldn't reset your conversation just now.".into();
+        }
+        if let Err(error) = self.model_locks.clear(&turn.key) {
+            eprintln!("Could not clear the model lock: {error}");
+            return "I cleared your chat history and quiz here, but couldn't reset the model. Try **Change model** on your next answer.".into();
+        }
+        "Fresh start~ I cleared your chat history, quiz and model choice here. Your saved preferences stay.".into()
+    }
+
     async fn append_conversation(&self, turn: &Turn, prompt: &str, response: &str) {
         let chat = turn.chat;
         if let Err(error) = self
@@ -2527,8 +2618,6 @@ fn parse_wake_names(value: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-const MODEL_WAKE_EXAMPLE: &str = "Using gpt astra 6 model, answer for me";
-
 fn split_model_wake(content: &str) -> Option<(&str, &str)> {
     let (header, request) = content.split_once(',')?;
     let (using, selection) = header.trim().split_once(char::is_whitespace)?;
@@ -2803,7 +2892,7 @@ impl GuildChat<'_> {
         }
         let content = message.content.trim();
         if let Some(rest) = content.strip_prefix(&self.config.command_prefix) {
-            if rest.is_empty() || rest.starts_with(' ') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
                 return Some(GuildRequest::Command(rest.trim()));
             }
         }
@@ -2816,12 +2905,15 @@ impl GuildChat<'_> {
         if let Some(model) = model_wake_request(content, wake, &self.config.endpoints, origin) {
             return Some(GuildRequest::Model(model));
         }
-        if mentions_bot(message, self.bot_id) {
-            return Some(GuildRequest::Mention);
-        }
+        // Discord can include the replied-to bot in mentions even when the
+        // member typed no mention. Only a new /plan should restart the session.
         if source.is_some_and(|m| m.author.id.get() == self.bot_id && self.is_reply_to(message, m))
+            && !is_guild_plan_opening(message, self.bot_id)
         {
             return Some(GuildRequest::Reply);
+        }
+        if mentions_bot(message, self.bot_id) {
+            return Some(GuildRequest::Mention);
         }
         wake.map(GuildRequest::Wake)
     }
@@ -3052,34 +3144,96 @@ impl GuildChat<'_> {
     }
 }
 
+const CLOSE_FENCE: &str = "\n```";
+
+fn code_fence_after<'a>(fence: Option<&'a str>, line: &'a str) -> Option<&'a str> {
+    let line = line.trim();
+    let Some(language) = line.strip_prefix("```") else {
+        return fence;
+    };
+    if fence.is_some() {
+        return fence.filter(|_| !language.is_empty());
+    }
+    if language.contains('`') {
+        return None;
+    }
+    // Preserve short language tags without repeating arbitrary code as a header.
+    if language.chars().count() <= 32 && !language.contains(char::is_whitespace) {
+        Some(line)
+    } else {
+        Some("```")
+    }
+}
+
+fn discord_split_point<'a>(
+    text: &'a str,
+    window: usize,
+    mut fence: Option<&'a str>,
+) -> (usize, Option<&'a str>) {
+    let mut outside = None;
+    let mut inside = None;
+    let mut used = 0;
+    let mut offset = 0;
+    for line in text.split('\n') {
+        // Count the whole line before deciding whether to add a closing fence.
+        let next = code_fence_after(fence, line);
+        let reserve = next.map_or(0, |_| CLOSE_FENCE.chars().count());
+        let end = used + line.chars().take(window + 1).count();
+        if end + reserve > window {
+            if let Some(split) = outside.or(inside) {
+                return split;
+            }
+            // No line break in the second half. Keep words together if possible.
+            let room = window.saturating_sub(used + reserve);
+            let limit = line.char_indices().nth(room).map_or(line.len(), |(i, _)| i);
+            let split = line[..limit]
+                .rfind(' ')
+                .filter(|&i| used + line[..i].chars().count() >= window / 2)
+                .unwrap_or(limit);
+            return (offset + split, fence);
+        }
+        if end >= window / 2 {
+            if next.is_none() {
+                outside = Some((offset + line.len(), None));
+            } else if fence.is_some() {
+                inside = Some((offset + line.len(), next));
+            }
+        }
+        fence = next;
+        offset += line.len() + 1;
+        used = end + 1;
+    }
+    (text.len(), None)
+}
+
 fn split_discord_message(text: &str) -> Vec<String> {
+    // Leave room for some answer text alongside the model label on the last message.
+    const MIN_TAIL: usize = MAX_DISCORD_MESSAGE_LENGTH / 4;
     let mut chunks = Vec::new();
     let mut remaining = text.trim();
-    while remaining.chars().count() > MAX_DISCORD_MESSAGE_LENGTH {
-        let limit = remaining
-            .char_indices()
-            .nth(MAX_DISCORD_MESSAGE_LENGTH)
-            .map(|(index, _)| index)
-            .unwrap_or(remaining.len());
-        let candidate = &remaining[..limit];
-        let halfway = candidate
-            .char_indices()
-            .nth(MAX_DISCORD_MESSAGE_LENGTH / 2)
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        let split = candidate
-            .rfind('\n')
-            .filter(|&index| index >= halfway)
-            .or_else(|| candidate.rfind(' ').filter(|&index| index >= halfway))
-            .unwrap_or(limit);
-        let chunk = remaining[..split].trim();
-        if !chunk.is_empty() {
-            chunks.push(chunk.to_owned());
+    let mut fence = None;
+    while !remaining.is_empty() {
+        let mut chunk = fence.map_or_else(String::new, |open| format!("{open}\n"));
+        let room = MAX_DISCORD_MESSAGE_LENGTH - chunk.chars().count();
+        let available = remaining.chars().take(room + MIN_TAIL).count();
+        if available <= room {
+            chunk.push_str(remaining);
+            chunks.push(chunk);
+            break;
         }
-        remaining = remaining[split..].trim();
-    }
-    if !remaining.is_empty() {
-        chunks.push(remaining.to_owned());
+        let (split, next_fence) = discord_split_point(remaining, available - MIN_TAIL, fence);
+        let (part, rest) = remaining.split_at(split);
+        fence = next_fence;
+        if fence.is_some() {
+            chunk.push_str(part);
+            chunk.push_str(CLOSE_FENCE);
+            // Consume only the line break. Indentation belongs to the next line.
+            remaining = rest.strip_prefix('\n').unwrap_or(rest);
+        } else {
+            chunk.push_str(part.trim_end());
+            remaining = rest.trim_start();
+        }
+        chunks.push(chunk);
     }
     chunks
 }
@@ -3276,6 +3430,29 @@ async fn replied_plan(
     Ok(None)
 }
 
+fn is_size_rejection(error: &serenity::Error) -> bool {
+    matches!(error,
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response))
+            if response.status_code == StatusCode::PAYLOAD_TOO_LARGE || response.error.code == 40005
+    )
+}
+
+const UPLOAD_TOO_LARGE_NOTICE: &str =
+    "Discord rejected the upload because it was too large. Try a smaller file or fewer images.";
+const ACCESS_DENIED_NOTICE: &str =
+    "Discord denied access. Ask an admin to check my channel permissions, including **Attach Files** for uploads.";
+
+fn command_failure_notice(error: &serenity::Error) -> &'static str {
+    if is_size_rejection(error) {
+        return UPLOAD_TOO_LARGE_NOTICE;
+    }
+    if matches!(error, serenity::Error::Http(http) if http.status_code() == Some(StatusCode::FORBIDDEN))
+    {
+        return ACCESS_DENIED_NOTICE;
+    }
+    "The command failed. Please try again later."
+}
+
 fn discord_send_timeout() -> Box<serenity::Error> {
     Box::new(serenity::Error::Io(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
@@ -3318,7 +3495,7 @@ async fn reply(ctx: &Context, message: &Message, content: impl Into<String>) -> 
     Ok(())
 }
 
-async fn reply_document_list(ctx: &Context, message: &Message, text: &str) -> BotResult<()> {
+async fn reply_in_chunks(ctx: &Context, message: &Message, text: &str) -> BotResult<()> {
     for (index, chunk) in split_discord_message(text).into_iter().enumerate() {
         if index == 0 {
             reply(ctx, message, chunk).await?;
@@ -3475,7 +3652,7 @@ fn model_button_row(id: &str) -> CreateActionRow {
 }
 
 async fn reply_with_retry(
-    ctx: &Context,
+    http: &Http,
     message: &Message,
     content: impl Into<String>,
     attachments: Vec<CreateAttachment>,
@@ -3539,19 +3716,16 @@ async fn reply_with_retry(
         .reference_message(message)
         .allowed_mentions(CreateAllowedMentions::new().replied_user(false))
         .components(rows);
-    let has_plan = attachments
-        .iter()
-        .any(|file| file.description.as_deref() == Some(PLAN_ATTACHMENT_DESCRIPTION));
-    if !attachments.is_empty() {
+    let has_attachments = !attachments.is_empty();
+    if has_attachments {
         builder = builder.add_files(attachments);
     }
-    let sent = match finish_send(message.channel_id.send_message(&ctx.http, builder)).await {
+    let sent = match finish_send(message.channel_id.send_message(http, builder)).await {
         Ok(sent) => sent,
+        // A caption alone cannot stand in for a file or a private quiz launcher.
+        Err(error) if has_attachments || quiz.is_some() => return Err(error),
         Err(error) => {
             eprintln!("Could not send the reply with its controls: {error}");
-            if has_plan || quiz.is_some() {
-                return Err(error);
-            }
             if review.is_some() || choices.is_some() || typed.is_some() {
                 let text = if let Some((question, review)) = review {
                     let labels = quiz::ReviewFormat::ALL.map(|format| format.label(review));
@@ -3564,14 +3738,14 @@ async fn reply_with_retry(
                     .reference_message(message)
                     .allowed_mentions(CreateAllowedMentions::new().replied_user(false))
                     .components(vec![model_button_row(model_button)]);
-                finish_send(message.channel_id.send_message(&ctx.http, question)).await?;
-                return Ok(());
+                finish_send(message.channel_id.send_message(http, question)).await?
+            } else {
+                send_reply(http, message, text).await?
             }
-            return reply(ctx, message, text).await;
         }
     };
     if let Err(error) = sent
-        .react(&ctx.http, ReactionType::Unicode(RETRY_EMOJI.to_owned()))
+        .react(http, ReactionType::Unicode(RETRY_EMOJI.to_owned()))
         .await
     {
         eprintln!("Could not add the retry reaction: {error}");
@@ -3990,7 +4164,7 @@ async fn deliver_quiz(
                 typed: None,
                 plan_again: None,
             };
-            reply_with_retry(ctx, message, chunk, vec![], Some(controls)).await
+            reply_with_retry(&ctx.http, message, chunk, vec![], Some(controls)).await
         } else if reference_later_chunks {
             reply(ctx, message, chunk).await
         } else {
@@ -4051,7 +4225,7 @@ async fn deliver_generated(
     for (index, chunk) in split_discord_message(&visible).into_iter().enumerate() {
         if index == 0 {
             reply_with_retry(
-                ctx,
+                &ctx.http,
                 reply_to,
                 chunk,
                 reply_attachments(&generated.images, &files, generated.plan_file),
@@ -4091,7 +4265,7 @@ async fn reply_plan_failure(
     });
     for (index, chunk) in split_discord_message(&text).into_iter().enumerate() {
         if index == 0 {
-            reply_with_retry(ctx, message, chunk, Vec::new(), controls.take()).await?;
+            reply_with_retry(&ctx.http, message, chunk, Vec::new(), controls.take()).await?;
         } else {
             reply(ctx, message, chunk).await?;
         }
@@ -4238,13 +4412,18 @@ fn ephemeral_notice(content: impl Into<String>) -> CreateInteractionResponse {
     )
 }
 
-fn public_menu(content: impl Into<String>, row: CreateActionRow) -> CreateInteractionResponse {
-    CreateInteractionResponse::Message(
-        CreateInteractionResponseMessage::new()
-            .content(content)
-            .allowed_mentions(CreateAllowedMentions::new())
-            .components(vec![row]),
-    )
+async fn edit_model_menu(
+    http: &Http,
+    interaction: &ComponentInteraction,
+    content: impl Into<String>,
+    row: Option<CreateActionRow>,
+) -> BotResult<()> {
+    let edit = EditInteractionResponse::new()
+        .content(content)
+        .allowed_mentions(CreateAllowedMentions::new())
+        .components(row.into_iter().collect());
+    interaction.edit_response(http, edit).await?;
+    Ok(())
 }
 
 fn confirm_plan_choice(content: String, message: &Message) -> CreateInteractionResponse {
@@ -4284,7 +4463,7 @@ async fn send_review_reply(ctx: &Context, card: &Message, text: &str) -> BotResu
     Ok(())
 }
 
-async fn review_choice_notice(
+async fn private_followup(
     ctx: &Context,
     interaction: &ComponentInteraction,
     content: &str,
@@ -4325,6 +4504,15 @@ fn claim_retry(used: &mut HashSet<u64>, message_id: u64) -> bool {
 
 fn release_retry(used: &mut HashSet<u64>, message_id: u64) {
     used.remove(&message_id);
+}
+
+fn cooldown_notice(remaining: u64) -> String {
+    let unit = if remaining == 1 { "second" } else { "seconds" };
+    if RETRY_POSTED.try_with(|_| ()).is_ok() {
+        format!("Please wait {remaining} {unit}, then remove and re-add your {RETRY_EMOJI} reaction to retry.")
+    } else {
+        format!("Please wait {remaining} {unit}, then try again.")
+    }
 }
 
 fn retry_emoji() -> ReactionType {
@@ -4751,12 +4939,7 @@ impl Handler {
         }
         let remaining = self.state.turns.cooldown_remaining(turn.chat).await;
         if remaining > 0 {
-            send_reply(
-                http,
-                message,
-                format!("Please wait {remaining} more second(s) before your next request."),
-            )
-            .await?;
+            send_reply(http, message, cooldown_notice(remaining)).await?;
             return Ok(None);
         }
         // A direct publication needs no chat model, thread title or attachment history.
@@ -4903,25 +5086,11 @@ impl Handler {
             return Ok(());
         };
         if user_prompt.trim().is_empty() {
-            reply(
-                ctx,
-                message,
-                "Hewwo~ call me by name and tell me what's on your mind! (｡･ω･｡)ﾉ♡",
-            )
-            .await?;
-            return Ok(());
+            return reply(ctx, message, self.state.config.greeting()).await;
         }
         let remaining = self.state.turns.cooldown_remaining(chat).await;
         if remaining > 0 {
-            reply(
-                ctx,
-                message,
-                format!(
-                    "Eep, give me {remaining} more second(s) before your next chat, cutie~ (｡•́‿•̀｡)"
-                ),
-            )
-            .await?;
-            return Ok(());
+            return reply(ctx, message, cooldown_notice(remaining)).await;
         }
         let turn = self.state.turns.enter(chat, false).await;
         let mut quiz = self.quiz_turn(message, user_prompt).await;
@@ -5050,12 +5219,7 @@ impl Handler {
         };
         let remaining = self.state.turns.cooldown_remaining(chat).await;
         if remaining > 0 {
-            return reply(
-                ctx,
-                message,
-                format!("Please wait {remaining} more second(s) before your next request."),
-            )
-            .await;
+            return reply(ctx, message, cooldown_notice(remaining)).await;
         }
         let turn = self.state.turns.enter(chat, false).await;
         let history = message
@@ -5088,7 +5252,7 @@ impl Handler {
                 let text = format!("I couldn't analyze those messages: {error}");
                 for (index, chunk) in split_discord_message(&text).into_iter().enumerate() {
                     if index == 0 {
-                        reply_with_retry(ctx, message, chunk, Vec::new(), None).await?;
+                        reply_with_retry(&ctx.http, message, chunk, Vec::new(), None).await?;
                     } else {
                         send_plain(ctx, message, chunk).await?;
                     }
@@ -5105,7 +5269,7 @@ impl Handler {
         let response = endpoints::append_provider_label(&response, &label);
         for (index, chunk) in split_discord_message(&response).into_iter().enumerate() {
             if index == 0 {
-                reply_with_retry(ctx, message, chunk, Vec::new(), None).await?;
+                reply_with_retry(&ctx.http, message, chunk, Vec::new(), None).await?;
             } else {
                 send_plain(ctx, message, chunk).await?;
             }
@@ -5159,7 +5323,7 @@ impl Handler {
                         "I couldn't list Data Leviathan sources just now.".into()
                     }
                 };
-                return reply_document_list(ctx, message, &text).await;
+                return reply_in_chunks(ctx, message, &text).await;
             }
             Request::Add(text) => {
                 return self
@@ -5182,12 +5346,7 @@ impl Handler {
         } else {
             let remaining = self.state.turns.cooldown_remaining(chat).await;
             if remaining > 0 {
-                return reply(
-                    ctx,
-                    message,
-                    format!("Please wait {remaining} more second(s) before your next request."),
-                )
-                .await;
+                return reply(ctx, message, cooldown_notice(remaining)).await;
             }
             let turn = self.state.turns.enter(chat, false).await;
             let model = self.state.chat_model_for(&turn.key);
@@ -5213,7 +5372,7 @@ impl Handler {
             Err(error) => {
                 eprintln!("Data Leviathan request failed: {error}");
                 return reply_with_retry(
-                    ctx,
+                    &ctx.http,
                     message,
                     "I couldn't check Data Leviathan just now. Please try again.",
                     Vec::new(),
@@ -5230,27 +5389,11 @@ impl Handler {
     }
 
     async fn help(&self, ctx: &Context, message: &Message) -> BotResult<()> {
-        let prefix = &self.state.config.command_prefix;
-        let wake_line = if let Some(first) = self.state.config.wake_names.first() {
-            format!("Wake names: {}. Start a message with one, like `{first}, what's the weather in Da Nang?`\nIn Vietnamese, try `ê {first} ơi, xài 6 lunar trả lời tôi, <câu hỏi>` to choose GPT-6 Luna.", self.state.config.wake_names.join(", "))
-        } else {
-            "Wake names are disabled.".into()
-        };
-        let help = format!("Hewwo~ I'm KnownSphere, your cozy chat buddy! (｡･ω･｡)ﾉ♡\n`{prefix} ask <message>` - chat with me\n`{prefix} <message>` - quick chat\n`{prefix} new` - start a fresh conversation and clear your model choice in this channel\nReports use only messages you sent to me among the last 100 in this channel.\n`{prefix} summarize [1-100]` - summarize your requests\n`{prefix} actions [1-100]` - find explicit action items\n`{prefix} decisions [1-100]` - list decisions and open questions\n`{prefix} help` - show this help\n{wake_line}\n`{MODEL_WAKE_EXAMPLE}` - choose a model for your reply. I save the model that answers for your later messages in this server and channel.\nAsk me for definitions, background facts, current news, the current time, arithmetic, a chart image, a dice roll, weather, or a quote.\nAsk me to export an Excel sheet, Markdown, text, or code, and I'll attach one Markdown file.
-For a cited answer, ask about this server explicitly, like `What are this server's rules?` or `Nội quy server mình là gì?`. Ask `Data Leviathan, how do I join?` to search only the shared library. Use `data-leviathan list` to see sources.
-In chat or a forum thread, admins can send `Add to Data Leviathan: <text>` or attach one PDF, Markdown, text or CSV file to `Add this to Data Leviathan` or `Thêm cái này vào Data Leviathan cho tôi được không?`. Everyone in the server can search it.
-To save how I should address you, try `{prefix} ask Call me River` or `{prefix} ask Gọi tôi là Mộc`.
-Outside the forum, admins can also use `{prefix} rag add`, `{prefix} rag list`, `{prefix} rag status`, `{prefix} rag reindex` or `{prefix} rag remove <filename>`. Reuse a filename to replace it.
-Within 24 hours, press Export ZIP on your retouch for a private download or reply to it with `export zip` or `export to zip` to post the original PNG in a ZIP here.
-A formula in an answer is attached as a numbered image. The message cites [Formula 1] or [Công thức 1].\nIn an age-restricted channel I can answer adult topics. Minors are still off limits.\nAsk me to remember a nickname, pronouns, interests, reply style, preferred language, skills, learning goals, or projects. Try `Remember my Atlas project has a working demo.` Save another update by name to replace its progress.\nAsk what I remember, remove one item, forget everything, or turn memory off/on. Saved details follow you across channels in this server.\nStart a forum topic with `/plan`, or mention me with `/plan` first. I'll ask one question with a few choices, as `1: option`, `2: option`, and Custom. A date, number, time, link, duration, short answer, or longer note keeps those choices and adds a button that opens a form. Several facts open one form with up to five fields. If something important is still unknown, I ask a different question. I will not ask the same thing again. Then I attach the Markdown plan. Reply to that message with any changes and I’ll attach the revised plan.\nMention me or reply to one of my messages to chat.\nReact with 🔄 on an answer to try it once. To try again, react on the new answer.\nPress Change model on an answer, then pick the new model from the list.");
-        for (index, chunk) in split_discord_message(&help).into_iter().enumerate() {
-            if index == 0 {
-                reply(ctx, message, chunk).await?;
-            } else {
-                send_plain(ctx, message, chunk).await?;
-            }
-        }
-        Ok(())
+        let help = self
+            .state
+            .config
+            .help_text(self.state.image_generation.enabled());
+        reply_in_chunks(ctx, message, &help).await
     }
 
     async fn handle_command(
@@ -5285,7 +5428,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
                     .manage_documents(&ctx.http, message, arguments)
                     .await
                     .unwrap_or_else(|reason| reason);
-                reply_document_list(ctx, message, &text).await
+                reply_in_chunks(ctx, message, &text).await
             }
             "ask" => {
                 self.answer_prompt(ctx, message, arguments, source, true, PlanRequest::Off)
@@ -5293,28 +5436,11 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             }
             "new" => {
                 let turn = self.state.turns.enter(chat, false).await;
-                if let Err(error) = self
+                let notice = self
                     .state
-                    .memory_mcp
-                    .call(
-                        "conversation_reset",
-                        json!({}),
-                        chat.guild,
-                        chat.user,
-                        Some(chat.channel),
-                    )
-                    .await
-                {
-                    eprintln!("Could not reset conversation through MCP: {error}");
-                    return reply(ctx, message, "I couldn't reset your conversation just now.")
-                        .await;
-                }
-                if let Err(error) = self.state.model_locks.clear(&turn.key) {
-                    eprintln!("Could not clear the model lock: {error}");
-                    return reply(ctx, message, "I couldn't reset your conversation just now.")
-                        .await;
-                }
-                reply(ctx, message, "Fresh chat, fresh start~ (｡･ω･｡)ﾉ♡").await
+                    .reset_conversation(&turn, arguments, repeat)
+                    .await;
+                reply(ctx, message, notice).await
             }
             "summarize" | "actions" | "decisions" => {
                 let report = match command.to_ascii_lowercase().as_str() {
@@ -5397,34 +5523,50 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         {
             return Ok(());
         }
-        match self.state.guild_chat(chat).request(message, source.as_ref()) {
+        match self
+            .state
+            .guild_chat(chat)
+            .request(message, source.as_ref())
+        {
             None => Ok(()),
             Some(GuildRequest::Command("")) => self.help(ctx, message).await,
-            Some(GuildRequest::Command(remainder)) => self.handle_command(ctx, message, remainder, source, forum_repeat).await,
-            Some(GuildRequest::Leviathan(request)) => self.handle_leviathan(ctx, message, request, forum_repeat, None).await,
+            Some(GuildRequest::Command(remainder)) => {
+                self.handle_command(ctx, message, remainder, source, forum_repeat)
+                    .await
+            }
+            Some(GuildRequest::Leviathan(request)) => {
+                self.handle_leviathan(ctx, message, request, forum_repeat, None)
+                    .await
+            }
             Some(GuildRequest::Model(Err(error))) => {
                 reply(
                     ctx,
                     message,
-                    format!("{error} Try `{MODEL_WAKE_EXAMPLE}` with a configured model ID or `provider/model`."),
+                    format!("{error} {}", self.state.config.model_wake_hint()),
                 )
                 .await
             }
-            Some(GuildRequest::Model(Ok((prompt, label)))) => MODEL_OVERRIDE
-                .scope(label, async {
-                    if let Some(request) = data_leviathan::parse(prompt) {
-                        return self.handle_leviathan(ctx, message, request, forum_repeat, None).await;
-                    }
-                    self.answer_prompt(ctx, message, prompt, source, true, PlanRequest::Off).await
-                })
-                .await,
+            Some(GuildRequest::Model(Ok((prompt, label)))) => {
+                MODEL_OVERRIDE
+                    .scope(label, async {
+                        if let Some(request) = data_leviathan::parse(prompt) {
+                            return self
+                                .handle_leviathan(ctx, message, request, forum_repeat, None)
+                                .await;
+                        }
+                        self.answer_prompt(ctx, message, prompt, source, true, PlanRequest::Off)
+                            .await
+                    })
+                    .await
+            }
             Some(GuildRequest::Mention) => {
                 let cleaned = clean_discord_content(&message.content);
                 let (prompt, plan) = match split_plan_request(&cleaned) {
                     Some(topic) => (plan_topic(topic), PlanRequest::Opening),
                     None => (cleaned.as_str(), PlanRequest::Mention),
                 };
-                self.answer_prompt(ctx, message, prompt, source, true, plan).await
+                self.answer_prompt(ctx, message, prompt, source, true, plan)
+                    .await
             }
             Some(GuildRequest::Reply) => {
                 let prompt = clean_discord_content(&message.content);
@@ -5439,7 +5581,15 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
                 .await
             }
             Some(GuildRequest::Wake(prompt)) => {
-                self.answer_prompt(ctx, message, prompt, source, !prompt.is_empty(), PlanRequest::Off).await
+                self.answer_prompt(
+                    ctx,
+                    message,
+                    prompt,
+                    source,
+                    !prompt.is_empty(),
+                    PlanRequest::Off,
+                )
+                .await
             }
         }
     }
@@ -5512,12 +5662,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             .await;
         if let Err(error) = &result {
             eprintln!("Retry failed: {error}");
-            let _ = reply(
-                ctx,
-                &original,
-                "The command failed. Please try again later.",
-            )
-            .await;
+            let _ = reply(ctx, &original, command_failure_notice(error)).await;
         }
         if result.is_err() || !posted.load(Ordering::Relaxed) {
             release_retry(&mut *self.state.spent_retries.lock().await, message_id);
@@ -5528,8 +5673,8 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         Ok(())
     }
 
-    async fn model_options(&self, ctx: &Context, message: &Message) -> Vec<(String, String)> {
-        let forum = self.is_new_forum_thread(ctx, message).await;
+    async fn model_options(&self, http: &Http, message: &Message) -> Vec<(String, String)> {
+        let forum = self.is_new_forum_thread(http, message).await;
         model_menu_choices(
             forum,
             &self.state.config.forum_models,
@@ -5713,7 +5858,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             Ok(context) => context,
             Err(error) => {
                 eprintln!("Could not load the review choice: {error}");
-                return review_choice_notice(
+                return private_followup(
                     ctx,
                     interaction,
                     "I couldn't load that choice. Please try again.",
@@ -5722,8 +5867,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             }
         };
         let Some(turn) = quiz::Turn::select_format(card.id.get(), context, offer, format) else {
-            return review_choice_notice(ctx, interaction, "This review has already moved on.")
-                .await;
+            return private_followup(ctx, interaction, "This review has already moved on.").await;
         };
         let model = self.state.chat_model_for(&guard.key);
         let facts = load_channel_facts(ctx.http.as_ref(), card.channel_id, guild.get()).await;
@@ -5754,7 +5898,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             Ok(generated) => generated,
             Err(error) => {
                 eprintln!("Could not continue the selected review: {error}");
-                return review_choice_notice(
+                return private_followup(
                     ctx,
                     interaction,
                     "I couldn't continue the review. Please select the format again.",
@@ -5771,7 +5915,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         };
         if let Err(error) = delivery {
             eprintln!("Could not deliver the selected review: {error}");
-            return review_choice_notice(
+            return private_followup(
                 ctx,
                 interaction,
                 "I saved the reply. Choose the format again to retry delivery.",
@@ -6077,7 +6221,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             .await;
         if let Err(error) = &result {
             eprintln!("Plan choice failed: {error}");
-            let _ = reply(ctx, &bot_message, "I couldn't continue that plan just now.").await;
+            let _ = reply(ctx, &bot_message, command_failure_notice(error)).await;
         }
         release_retry(&mut *self.state.model_rewrites.lock().await, message_id);
         result
@@ -6473,7 +6617,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         }
         match &interaction.data.kind {
             ComponentInteractionDataKind::Button if change_button => {
-                self.offer_model_menu(ctx, interaction).await
+                self.offer_model_menu(&ctx.http, interaction).await
             }
             ComponentInteractionDataKind::StringSelect { values }
                 if parse_model_pick(custom_id).is_some() =>
@@ -6493,49 +6637,37 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
 
     async fn offer_model_menu(
         &self,
-        ctx: &Context,
+        http: &Http,
         interaction: &ComponentInteraction,
     ) -> BotResult<()> {
-        let Some(original) = message_to_answer_again(ctx, interaction).await else {
-            return respond(
-                ctx,
-                interaction,
-                ephemeral_notice("I couldn't find the message to answer again."),
-            )
-            .await;
+        // Looking up the original question can outlast Discord's response window.
+        interaction.defer_ephemeral(http).await?;
+        let (notice, menu) = match self.model_menu(http, interaction).await {
+            Ok(row) => ("Which model should I use? The new answer will appear in this channel. For a quiz, the change applies to the next turn.", Some(row)),
+            Err(notice) => (notice, None),
         };
+        edit_model_menu(http, interaction, notice, menu).await
+    }
+
+    async fn model_menu(
+        &self,
+        http: &Http,
+        interaction: &ComponentInteraction,
+    ) -> Result<CreateActionRow, &'static str> {
+        let original = message_to_answer_again(http, interaction)
+            .await
+            .ok_or("I couldn't find the message to answer again.")?;
         let bot_id = self.state.bot_id.load(Ordering::Relaxed);
-        if !asker_may_retry(
-            component_user_id(interaction),
-            original.author.id.get(),
-            bot_id,
-        ) {
-            return respond(
-                ctx,
-                interaction,
-                ephemeral_notice("Only the person who asked can change the model."),
-            )
-            .await;
+        let asker = original.author.id.get();
+        if !asker_may_retry(component_user_id(interaction), asker, bot_id) {
+            return Err("Only the person who asked can change the model.");
         }
-        let options = self.model_options(ctx, &interaction.message).await;
+        let options = self.model_options(http, &interaction.message).await;
         if options.is_empty() {
-            return respond(
-                ctx,
-                interaction,
-                ephemeral_notice("I don't have any models to offer."),
-            )
-            .await;
+            return Err("I don't have any models to offer.");
         }
-        let custom_id = model_pick_id(original.author.id.get(), original.id.get());
-        respond(
-            ctx,
-            interaction,
-            public_menu(
-                "Which model should I use?",
-                model_select_row(&custom_id, &options),
-            ),
-        )
-        .await
+        let custom_id = model_pick_id(asker, original.id.get());
+        Ok(model_select_row(&custom_id, &options))
     }
 
     async fn change_quiz_model(
@@ -6554,7 +6686,6 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         if turn.context.reply.is_none() {
             return Ok(false);
         }
-        interaction.defer(&ctx.http).await?;
         let forum = self.is_new_forum_thread(ctx, original).await;
         let turn = self
             .state
@@ -6568,14 +6699,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
                 "I couldn't change the model just now.".to_owned()
             }
         };
-        interaction
-            .edit_response(
-                &ctx.http,
-                EditInteractionResponse::new()
-                    .content(notice)
-                    .components(Vec::new()),
-            )
-            .await?;
+        edit_model_menu(&ctx.http, interaction, notice, None).await?;
         Ok(true)
     }
 
@@ -6605,7 +6729,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             )
             .await;
         };
-        let Some(value) = values.first() else {
+        let [value] = values else {
             return respond(
                 ctx,
                 interaction,
@@ -6613,16 +6737,11 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             )
             .await;
         };
-        let options = self.model_options(ctx, &interaction.message).await;
-        let Some((_, chosen)) = options.iter().find(|(_, option)| option == value) else {
-            return respond(
-                ctx,
-                interaction,
-                ephemeral_notice("That model is not in the list."),
-            )
-            .await;
+        interaction.defer(&ctx.http).await?;
+        let options = self.model_options(&ctx.http, &interaction.message).await;
+        let Some((_, chosen)) = options.into_iter().find(|(_, option)| option == value) else {
+            return private_followup(ctx, interaction, "That model is not in the list.").await;
         };
-        let chosen = chosen.clone();
         let mut question = match interaction
             .channel_id
             .message(&ctx.http, MessageId::new(question_id))
@@ -6631,10 +6750,10 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             Ok(message) => message,
             Err(error) => {
                 eprintln!("Could not load the message to rewrite: {error}");
-                return respond(
+                return private_followup(
                     ctx,
                     interaction,
-                    ephemeral_notice("I couldn't find the message to answer again."),
+                    "I couldn't find the message to answer again.",
                 )
                 .await;
             }
@@ -6643,10 +6762,10 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             guild_for_fetched_message(question.guild_id.map(|id| id.get()), guild_id.get())
         else {
             eprintln!("Could not rewrite a message from another server");
-            return respond(
+            return private_followup(
                 ctx,
                 interaction,
-                ephemeral_notice("I couldn't find the message to answer again."),
+                "I couldn't find the message to answer again.",
             )
             .await;
         };
@@ -6655,10 +6774,10 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
             || question.author.bot
             || question.author.id.get() != asker
         {
-            return respond(
+            return private_followup(
                 ctx,
                 interaction,
-                ephemeral_notice("I couldn't find the message to answer again."),
+                "I couldn't find the message to answer again.",
             )
             .await;
         }
@@ -6673,28 +6792,16 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         let chat = Chat::new(guild, question.channel_id.get(), asker);
         let remaining = self.state.turns.cooldown_left(chat).await;
         if remaining > 0 {
-            return respond(
-                ctx,
-                interaction,
-                ephemeral_notice(format!(
-                    "Please wait {remaining} more second(s) before your next request."
-                )),
-            )
-            .await;
+            return private_followup(ctx, interaction, &cooldown_notice(remaining)).await;
         }
         if !claim_retry(&mut *self.state.model_rewrites.lock().await, question_id) {
-            return respond(
-                ctx,
-                interaction,
-                ephemeral_notice("I'm already rewriting that answer."),
-            )
-            .await;
+            return private_followup(ctx, interaction, "I'm already rewriting that answer.").await;
         }
-        // Generation can outlast Discord's 3-second interaction window.
-        if let Err(error) = respond(
-            ctx,
+        if let Err(error) = edit_model_menu(
+            &ctx.http,
             interaction,
-            replace_notice(format!("Rewriting that answer with {chosen}.")),
+            format!("Rewriting that answer with {chosen}."),
+            None,
         )
         .await
         {
@@ -6707,12 +6814,7 @@ A formula in an answer is attached as a numbered image. The message cites [Formu
         release_retry(&mut *self.state.model_rewrites.lock().await, question_id);
         if let Err(error) = result {
             eprintln!("Change model failed: {error}");
-            let _ = reply(
-                ctx,
-                &question,
-                "The command failed. Please try again later.",
-            )
-            .await;
+            let _ = reply(ctx, &question, command_failure_notice(&error)).await;
         }
         Ok(())
     }
@@ -6796,16 +6898,16 @@ fn present_topic(topic: Option<&str>) -> Option<&str> {
 }
 
 async fn message_to_answer_again(
-    ctx: &Context,
+    http: &Http,
     interaction: &ComponentInteraction,
 ) -> Option<Message> {
-    if let Some(original) = direct_reply(&ctx.http, &interaction.message).await {
+    if let Some(original) = direct_reply(http, &interaction.message).await {
         return Some(original);
     }
     // A component payload often omits the reply reference. The stored answer still has it.
     let loaded = match interaction
         .channel_id
-        .message(&ctx.http, interaction.message.id)
+        .message(http, interaction.message.id)
         .await
     {
         Ok(message) => message,
@@ -6814,7 +6916,7 @@ async fn message_to_answer_again(
             return None;
         }
     };
-    let Some(original) = direct_reply(&ctx.http, &loaded).await else {
+    let Some(original) = direct_reply(http, &loaded).await else {
         eprintln!("Change model answer {} has no reply reference", loaded.id);
         return None;
     };
@@ -6838,12 +6940,7 @@ impl EventHandler for Handler {
     async fn message(&self, ctx: Context, message: Message) {
         if let Err(error) = self.handle_message(&ctx, &message).await {
             eprintln!("Command failed: {error}");
-            let _ = reply(
-                &ctx,
-                &message,
-                "The command failed. Please try again later.",
-            )
-            .await;
+            let _ = reply(&ctx, &message, command_failure_notice(&error)).await;
         }
     }
 
@@ -7044,18 +7141,7 @@ fn schedule_formula_files(files: &[(String, Vec<u8>)]) -> Vec<CreateAttachment> 
 }
 
 fn scheduled_chunks(user_id: u64, body: &str) -> Vec<String> {
-    let mention = format!("<@{user_id}>");
-    let mut chunks = split_discord_message(body);
-    if chunks.is_empty() {
-        return vec![mention];
-    }
-    let combined = format!("{mention}\n{}", chunks[0]);
-    if combined.chars().count() <= MAX_DISCORD_MESSAGE_LENGTH {
-        chunks[0] = combined;
-    } else {
-        chunks.insert(0, mention);
-    }
-    chunks
+    split_discord_message(&format!("<@{user_id}>\n{}", body.trim()))
 }
 
 #[tokio::main]
@@ -7144,7 +7230,8 @@ mod tests {
         );
         let long = "word ".repeat(500);
         let chunks = scheduled_chunks(7, &long);
-        assert!(chunks[0].starts_with("<@7>"));
+        assert!(chunks[0].starts_with("<@7>\nword "));
+        assert_eq!(chunks.join(" "), format!("<@7>\n{}", long.trim_end()));
         assert!(chunks
             .iter()
             .all(|chunk| chunk.chars().count() <= MAX_DISCORD_MESSAGE_LENGTH));
@@ -7746,6 +7833,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_clears_history_and_model_only_as_a_standalone_direct_command() {
+        let (mut state, _files) = test_state("http://127.0.0.1:1").await;
+        state.config.command_prefix = "!k".into();
+        let turn = state.turns.enter(Chat::new(1, 2, 5), false).await;
+        state.append_conversation(&turn, "Question", "Answer").await;
+        state.model_locks.remember(&turn.key, "local/demo").unwrap();
+        let history_len = || async {
+            state
+                .memory_mcp
+                .call("memory_context", json!({}), 1, 5, Some(2))
+                .await
+                .unwrap()["history"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        for (arguments, repeat) in [("ideas for dinner", false), ("", true)] {
+            let notice = state.reset_conversation(&turn, arguments, repeat).await;
+            assert_eq!(history_len().await, 2);
+            assert!(state.model_locks.get(&turn.key).is_some());
+            assert!(notice.contains("!k new"));
+        }
+        state.reset_conversation(&turn, "", false).await;
+        assert_eq!(history_len().await, 0);
+        assert!(state.model_locks.get(&turn.key).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_empty_request_offers_a_working_command_even_without_wake_names() {
+        let (mut state, _files) = test_state("http://127.0.0.1:1").await;
+        state.config.wake_names.clear();
+        state.config.command_prefix = "!k".into();
+        let greeting = state.config.greeting();
+        let example = greeting.split('`').nth(1).unwrap_or_default();
+        let message = guild_message(5, 3, example);
+        assert!(matches!(
+            state.guild_chat(Chat::new(1, 2, 5)).request(&message, None),
+            Some(GuildRequest::Command(command)) if command.starts_with("ask ") && command.len() > 4
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_retry_during_cooldown_tells_the_member_how_to_react_again() {
+        let chat_notice = cooldown_notice(1);
+        assert!(chat_notice.contains("1 second,"));
+        assert!(!chat_notice.contains(RETRY_EMOJI));
+        let notice = RETRY_POSTED
+            .scope(Arc::new(AtomicBool::new(false)), async {
+                cooldown_notice(3)
+            })
+            .await;
+        assert!(notice.starts_with("Please wait 3 seconds"));
+        assert!(notice.contains(RETRY_EMOJI));
+        assert!(notice.contains("remove"));
+    }
+
+    #[tokio::test]
+    async fn help_examples_work_with_the_servers_model_and_wake_names() {
+        let (mut state, _files) = test_state("http://127.0.0.1:1").await;
+        state.config.command_prefix = "!k".into();
+        state.config.wake_names = parse_wake_names("Mộc").unwrap();
+        for names_enabled in [true, false] {
+            if !names_enabled {
+                state.config.wake_names.clear();
+            }
+            let help = state.config.help_text(false);
+            let guild = state.guild_chat(Chat::new(1, 2, 5));
+            let examples = help.split('`').skip(1).step_by(2);
+            let mut saw_model = false;
+            for example in examples {
+                let message = guild_message(5, 3, example);
+                if let Some(GuildRequest::Model(selection)) = guild.request(&message, None) {
+                    let (prompt, model) = selection.unwrap();
+                    assert!(!prompt.is_empty());
+                    assert_eq!(model, "local/demo");
+                    saw_model = true;
+                }
+            }
+            assert!(saw_model);
+            assert_eq!(help.contains("Mộc"), names_enabled);
+            assert!(help.contains("!k help"));
+            assert!(!help.contains("!knowsphere"));
+        }
+    }
+
+    #[tokio::test]
+    async fn default_help_fits_one_reply_and_describes_available_features() {
+        let (mut state, _files) = test_state("http://127.0.0.1:1").await;
+        let help = state.config.help_text(false);
+        assert_eq!(split_discord_message(&help).len(), 1);
+        assert!(!help.contains("Export ZIP"));
+        assert!(!help.contains("forum"));
+        state.config.forum_channel = Some(ChannelId::new(8));
+        state.config.endpoints = endpoints::set_for_test("http://127.0.0.1:1", &"m".repeat(128));
+        let full_help = state.config.help_text(true);
+        assert!(full_help.contains("forum"));
+        assert!(full_help.contains("Export ZIP"));
+        assert_eq!(split_discord_message(&full_help).len(), 1);
+    }
+
+    #[tokio::test]
     async fn model_wake_validates_input_and_honors_change_model() {
         let endpoints = endpoints::set_for_test("http://127.0.0.1:9/v1", "demo");
         assert!(
@@ -8025,6 +8213,88 @@ mod tests {
             .iter()
             .all(|chunk| chunk.chars().count() <= MAX_DISCORD_MESSAGE_LENGTH));
         assert_eq!(chunks.join(" "), text.trim());
+    }
+
+    #[test]
+    fn plain_text_can_use_the_full_discord_window() {
+        let text = "界".repeat(2 * MAX_DISCORD_MESSAGE_LENGTH);
+        let chunks = split_discord_message(&text);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn code_blocks_near_a_split_stay_together_when_they_fit() {
+        let block = format!("```rust\n{}```", "    call();\n".repeat(54));
+        let text = format!("{}\n{block}", "a".repeat(1850));
+        let chunks = split_discord_message(&text);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1], block);
+        assert_eq!(chunks.join("\n"), text);
+    }
+
+    #[test]
+    fn a_closing_code_fence_can_use_the_last_characters_of_a_message() {
+        for length in 1884..=1888 {
+            let block = format!("```rust\n{}\n```", "🐱".repeat(length));
+            let tail = "b".repeat(500);
+            let chunks = split_discord_message(&format!("{block}\n{tail}"));
+            assert_eq!(chunks.len(), 2);
+            assert!(chunks[0] == block, "split the closing fence at {length}");
+            assert_eq!(chunks[1], tail);
+        }
+    }
+
+    #[test]
+    fn the_last_code_line_stays_with_the_closing_fence() {
+        let code = "    call();\n".repeat(157);
+        let text = format!("```rust\n{code}xx\n```\n{}", "b".repeat(700));
+        let chunks = split_discord_message(&text);
+        assert_eq!(chunks.len(), 2);
+        assert!(!chunks[1].starts_with("```rust\n```"));
+        assert_eq!(chunks.join("\n").replace("\n```\n```rust\n", "\n"), text);
+    }
+
+    #[test]
+    fn a_long_reply_keeps_the_provider_label_with_the_end_of_the_answer() {
+        let text = visible_reply(&"word ".repeat(379), "local/demo", false, false);
+        let chunks = split_discord_message(&text);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[1].ends_with("word\n\nlocal/demo"));
+        assert_eq!(chunks.join(" "), text);
+    }
+
+    #[test]
+    fn long_code_replies_preserve_the_language_and_indentation_in_every_message() {
+        let code = "    print('Chào 🐱')\n".repeat(240);
+        let text = format!("Example\n```python\nif ready:\n{code}```\n\nlocal/demo");
+        let chunks = split_discord_message(&text);
+        assert!(chunks.len() >= 3);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= MAX_DISCORD_MESSAGE_LENGTH);
+            assert_eq!(chunk.matches("```").count(), 2);
+        }
+        assert!(chunks[1].starts_with("```python\n    print"));
+        assert_eq!(chunks.join("\n").replace("\n```\n```python\n", "\n"), text);
+    }
+
+    #[test]
+    fn code_with_a_single_oversized_line_splits_without_losing_unicode() {
+        let line = "🍵".repeat(4100);
+        let text = format!("```\n{line}\n```");
+        let chunks = split_discord_message(&text);
+        let mut restored = String::new();
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= MAX_DISCORD_MESSAGE_LENGTH);
+            restored.push_str(
+                chunk
+                    .strip_prefix("```\n")
+                    .unwrap()
+                    .strip_suffix("\n```")
+                    .unwrap(),
+            );
+        }
+        assert_eq!(restored, line);
     }
 
     #[test]
@@ -8510,6 +8780,129 @@ mod tests {
             .unwrap()
             .contains("member who requested"));
         assert_eq!(reply["allowed_mentions"]["replied_user"], false);
+    }
+
+    #[tokio::test]
+    async fn model_menu_acknowledges_privately_before_fetching_the_request_and_checks_the_asker() {
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let handler = Handler {
+            state: Arc::new(state),
+        };
+        let question = guild_message(5, 3, "KnownSphere, hello");
+        let mut answer = replying_to(guild_message(42, 4, "Hello!"), &question);
+        answer.referenced_message = None;
+        for user in [5, 6] {
+            let interaction: ComponentInteraction = serde_json::from_value(json!({
+                "id": 100, "application_id": 42, "guild_id": 1, "channel_id": 2,
+                "data":{"component_type":2, "custom_id":CHANGE_MODEL_BUTTON},
+                "user":guild_message(user, 5, "").author, "message":answer, "token":"mock",
+                "version":1, "locale":"en-US", "entitlements":[], "attachment_size_limit":8388608
+            }))
+            .unwrap();
+            let (proxy, mut calls) = serve_recorded_responses(vec![
+                (204, String::new()),
+                (200, json!(question).to_string()),
+                (200, json!(answer).to_string()),
+            ])
+            .await;
+            let http = serenity::http::HttpBuilder::new("test")
+                .application_id(serenity::all::ApplicationId::new(42))
+                .proxy(proxy)
+                .ratelimiter_disabled(true)
+                .build();
+            handler.offer_model_menu(&http, &interaction).await.unwrap();
+            let ack = calls.try_recv().unwrap();
+            assert_eq!(ack["type"], 5);
+            assert_eq!(ack["data"]["flags"], 64);
+            let edit = calls.try_recv().unwrap();
+            if user == 5 {
+                let menu = &edit["components"][0]["components"][0];
+                assert_eq!(menu["custom_id"], "model-pick:5:3");
+                assert_eq!(menu["options"][0]["value"], "local/demo");
+            } else {
+                assert!(edit["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("person who asked"));
+                assert!(edit["components"].as_array().is_none_or(Vec::is_empty));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_uploads_never_report_a_caption_as_a_delivered_file() {
+        for (status, code, hint) in [
+            (413, 40005, "smaller"),
+            (400, 40005, "smaller"),
+            (403, 50013, "permissions"),
+        ] {
+            let (proxy, mut replies) = serve_recorded_responses(vec![
+                (
+                    status,
+                    json!({"code":code,"message":"internal details"}).to_string(),
+                ),
+                (200, json!(guild_message(42, 4, "Sent")).to_string()),
+            ])
+            .await;
+            let http = serenity::http::HttpBuilder::new("test")
+                .proxy(proxy)
+                .ratelimiter_disabled(true)
+                .build();
+            let error = reply_with_retry(
+                &http,
+                &guild_message(5, 3, "Export this"),
+                "Here's the file.",
+                vec![CreateAttachment::bytes(b"hello".to_vec(), "note.md")],
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                replies.try_recv().is_err(),
+                "sent the caption without its file"
+            );
+            let notice = command_failure_notice(&error);
+            assert!(notice.contains(hint), "{notice}");
+            assert!(!notice.contains("internal details"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_reply_after_discord_rejects_the_buttons_still_counts_as_a_retry() {
+        let (proxy, mut replies) = serve_recorded_responses(vec![
+            (
+                400,
+                json!({"code":50035,"message":"Invalid Form Body"}).to_string(),
+            ),
+            (200, json!(guild_message(42, 4, "Answer")).to_string()),
+            (204, String::new()),
+        ])
+        .await;
+        let http = serenity::http::HttpBuilder::new("test")
+            .proxy(proxy)
+            .ratelimiter_disabled(true)
+            .build();
+        let posted = Arc::new(AtomicBool::new(false));
+        RETRY_POSTED
+            .scope(
+                Arc::clone(&posted),
+                reply_with_retry(
+                    &http,
+                    &guild_message(5, 3, "Question"),
+                    "Answer",
+                    vec![],
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        let first = replies.try_recv().unwrap();
+        let fallback = replies.try_recv().unwrap();
+        assert!(first["components"].is_array());
+        assert!(fallback["components"].is_null());
+        assert_eq!(fallback["content"], "Answer");
+        assert_eq!(fallback["allowed_mentions"]["replied_user"], false);
+        assert!(posted.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -9077,6 +9470,51 @@ mod tests {
         assert!(guild
             .request(&guild_message(6, 6, "!knowsphere ask secret"), None)
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn replying_to_a_plan_with_discord_mentions_still_continues_the_plan() {
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let guild = state.guild_chat(Chat::new(1, 2, 5));
+        let mut opening = guild_message(5, 3, "<@42> /plan learn Rust");
+        let bot = guild_message(42, 4, "How much time do you have?");
+        opening.mentions.push(bot.author.clone());
+        let question = replying_to(bot, &opening);
+        for text in ["Two hours", "<@42> Two hours", ""] {
+            let mut answer = replying_to(guild_message(5, 5, text), &question);
+            answer.mentions.push(question.author.clone());
+            assert!(
+                matches!(
+                    guild.request(&answer, Some(&question)),
+                    Some(GuildRequest::Reply)
+                ),
+                "{text}"
+            );
+        }
+        let mut restart = replying_to(guild_message(5, 6, "<@42> /plan cook dinner"), &question);
+        restart.mentions.push(question.author.clone());
+        assert!(matches!(
+            guild.request(&restart, Some(&question)),
+            Some(GuildRequest::Mention)
+        ));
+    }
+
+    #[tokio::test]
+    async fn guild_commands_accept_line_breaks_and_tabs_after_the_prefix() {
+        let (state, _files) = test_state("http://127.0.0.1:1").await;
+        let guild = state.guild_chat(Chat::new(1, 2, 5));
+        for gap in ["\n", "\t", "\r\n  ", "\u{a0}"] {
+            let request = guild_message(5, 3, &format!("!knowsphere{gap}ask first\nsecond"));
+            for origin in [RequestOrigin::Live, RequestOrigin::History] {
+                assert!(
+                    matches!(
+                        guild.parse_request(&request, None, origin),
+                        Some(GuildRequest::Command("ask first\nsecond"))
+                    ),
+                    "{gap:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -13042,11 +13480,6 @@ Can you show me the answer key?",
         let _roast = custom_roast_modal(4);
         let _notice = ephemeral_notice("Please wait.");
         let _updated = replace_notice("Done.");
-        let row = model_select_row(
-            "model-pick:1:2",
-            &[("demo".to_owned(), "local/demo".to_owned())],
-        );
-        let _menu = public_menu("Which model?", row);
         assert!(!is_retry_emoji(&ReactionType::Custom {
             animated: false,
             id: serenity::all::EmojiId::new(1),

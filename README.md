@@ -86,13 +86,13 @@ Pushes to `main` publish `ghcr.io/<repository>:main` and `ghcr.io/<repository>:s
 
 ## Chat
 
-The default prefix is `!knowsphere`. A message that is only the prefix shows help.
+The default prefix is `!knowsphere`. Send it on its own to see help with examples for your server. You can put a space, tab or line break between the prefix and the command.
 
 | Command | Action |
 | --- | --- |
 | `!knowsphere ask <message>` | Chat, including the reply chain |
 | `!knowsphere <message>` | Same chat path |
-| `!knowsphere new` | Clear this member's history in this channel |
+| `!knowsphere new` | Send on its own to clear your chat history, quiz and model choice here. Saved preferences stay. |
 | `!knowsphere summarize [1-100]` | Summarize recent user messages. Default 10 |
 | `!knowsphere actions [1-100]` | List explicit action items. Default 30 |
 | `!knowsphere decisions [1-100]` | List decisions and open questions. Default 30 |
@@ -103,7 +103,7 @@ The default prefix is `!knowsphere`. A message that is only the prefix shows hel
 | `!knowsphere rag remove <filename>` | Remove one document from future searches (admins only) |
 | `!knowsphere help` | Show help in the channel |
 
-These also start a chat:
+You can also start a chat without the prefix.
 
 - A mention of the bot.
 - A reply to one of the bot's messages.
@@ -112,11 +112,16 @@ These also start a chat:
 
 You can ask in another channel or forum thread while KnownSphere is still answering you. The 8-second cooldown applies separately to each member in each channel or thread. In a text channel, KnownSphere handles your requests in order while other members can chat at the same time. Everyone in a forum thread shares one conversation, so the bot answers comments in order.
 
-Long answers are split into messages of at most 1900 characters. The bot replies without pinging the member. The first part of an answer has a 🔄 reaction and a Change model button. The member who asked can add that reaction once. The next try is the 🔄 on the new answer. Change model sends a menu; picking a model posts a new answer with that model.
+Mention KnownSphere with `/plan learn Rust` to start a plan. Reply to each question or use its buttons. To revise the finished plan, reply to the message with the Markdown file.
 
-`summarize`, `actions`, and `decisions` read earlier messages in the channel. They cite Discord message links and skip bot messages.
+Long answers arrive in messages of at most 1,900 characters. The bot replies without pinging you. The first message carries any files and the controls for the answer.
 
-Outside forum threads, the first question uses `OPENAI_MODEL`. Later questions in that chat stay on that model. Change model picks another configured model and keeps it. `new` clears that choice.
+- **Retry** by adding 🔄 once per answer. If you hit the cooldown, wait for the time shown, then remove and re-add your reaction.
+- **Change model** opens a menu only you can see. Selecting a model posts a new answer in the channel. On a quiz reply, the selection applies to the next turn.
+
+`summarize`, `actions` and `decisions` use your requests to KnownSphere among the previous 100 messages in this channel. They cite Discord message links.
+
+Outside forum threads, the first question uses `OPENAI_MODEL` by default. Later questions in that chat stay on the selected model. If your question starts with a command word, use `!knowsphere ask new ideas for dinner`. Extra words after `!knowsphere new` leave the chat intact.
 
 ## Server documents
 

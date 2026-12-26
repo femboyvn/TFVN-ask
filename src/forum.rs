@@ -423,8 +423,13 @@ fn is_operational_reply(content: &str) -> bool {
         || content.starts_with("I couldn't reply just now:")
         || content.starts_with("Rewriting that answer with ")
         || content.starts_with("The next quiz turn will use ")
-        || content == "The command failed. Please try again later."
-        || content == "Which model should I use?"
+        || matches!(
+            content,
+            "The command failed. Please try again later."
+                | "Which model should I use?"
+                | crate::UPLOAD_TOO_LARGE_NOTICE
+                | crate::ACCESS_DENIED_NOTICE
+        )
 }
 
 pub fn has_answer_for(message_id: u64, recent: &[ForumMessage], bot_id: u64) -> bool {
@@ -1472,6 +1477,8 @@ mod tests {
             ),
             item(22, 99, true, Some(10), "I couldn't reply just now: timeout"),
             item(25, 99, true, Some(10), "Which model should I use?"),
+            item(27, 99, true, Some(10), crate::UPLOAD_TOO_LARGE_NOTICE),
+            item(28, 99, true, Some(10), crate::ACCESS_DENIED_NOTICE),
             item(
                 26,
                 99,
